@@ -1,7 +1,6 @@
 from typing import TYPE_CHECKING
 
 from httpx import Response
-from nonebot.compat import type_validate_python
 from nonebug.app import App
 import pytest
 import respx
@@ -75,7 +74,7 @@ def ceobecanteen_cookies_1() -> dict:
 async def test_parse_retweet(app: App):
     from nonebot_bison.platform.ceobecanteen.models import CookiesResponse
 
-    cookie_with_retweet = type_validate_python(CookiesResponse, get_json("ceobecanteen_cookies_with_retweet.json"))
+    cookie_with_retweet = CookiesResponse.model_validate(get_json("ceobecanteen_cookies_with_retweet.json"))
     assert cookie_with_retweet.data.cookies[0].item.retweeted
 
 
@@ -86,26 +85,26 @@ async def test_ceobe_snapshot(app: App, ceobecanteen: "CeobeCanteen"):
     sp_coolies = get_json("ceobe_special_cookies.json")
 
     # arknights-game:bulletin-list but not need to snapshot
-    cookie_bulletin_type2 = type_validate_python(CeobeCookie, sp_coolies[0])
+    cookie_bulletin_type2 = CeobeCookie.model_validate(sp_coolies[0])
     assert cookie_bulletin_type2.source.type == "arknights-game:bulletin-list"
     post = await ceobecanteen.parse(cookie_bulletin_type2)
     assert post.images
     assert len(post.images) == 1
     assert post.content == "【联合行动】\n定向寻访开启"
 
-    cookie_bulletin_type1 = type_validate_python(CeobeCookie, sp_coolies[1])
+    cookie_bulletin_type1 = CeobeCookie.model_validate(sp_coolies[1])
     post2 = await ceobecanteen.parse(cookie_bulletin_type1)
     assert post2.images
     assert len(post2.images) == 1
     assert not post2.content
 
-    cookie_offical = type_validate_python(CeobeCookie, sp_coolies[2])
+    cookie_offical = CeobeCookie.model_validate(sp_coolies[2])
     post3 = await ceobecanteen.parse(cookie_offical)
     assert post3.images
     assert len(post3.images) == 1
     assert not post3.content
 
-    cookie_common = type_validate_python(CeobeCookie, sp_coolies[3])
+    cookie_common = CeobeCookie.model_validate(sp_coolies[3])
     post4 = await ceobecanteen.parse(cookie_common)
     assert post4.images
     assert len(post4.images) == 7
@@ -134,7 +133,7 @@ async def test_parse_crazy(app: App, ceobecanteen):
 
     assert isinstance(ceobecanteen, CeobeCanteen)
 
-    cookie_offical = type_validate_python(CeobeCookie, get_json("ceobe_looooong_bulletin.json"))
+    cookie_offical = CeobeCookie.model_validate(get_json("ceobe_looooong_bulletin.json"))
     post4 = await ceobecanteen.parse(cookie_offical)
     show(ext((await post4.generate_messages())[0][0]))  # type: ignore
 

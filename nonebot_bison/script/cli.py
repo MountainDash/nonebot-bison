@@ -9,7 +9,6 @@ from typing import Any, TypeVar
 
 from anyio import Path as AIOPath
 from anyio import open_file
-from nonebot.compat import model_dump
 from nonebot.log import logger
 
 from nonebot_bison.config.subs_io import subscribes_export, subscribes_import
@@ -100,14 +99,14 @@ async def subs_export(path: Path, format: str):
                 # If stream is None, it returns the produced stream.
                 # safe_dump produces only standard YAML tags and cannot represent an arbitrary Python object.
                 # 进行以下曲线救国方案
-                json_data = json.dumps(model_dump(export_data), ensure_ascii=False)
+                json_data = json.dumps(export_data.model_dump(), ensure_ascii=False)
                 yaml_data = pyyaml.safe_load(json_data)
                 output = pyyaml.safe_dump(yaml_data, sort_keys=False)
                 await f.write(output)
 
             case "json":
                 logger.info("正在导出为json...")
-                json_data = json.dumps(model_dump(export_data), ensure_ascii=False, indent=4)
+                json_data = json.dumps(export_data.model_dump(), ensure_ascii=False, indent=4)
                 await f.write(json_data)
 
             case _:

@@ -1,7 +1,6 @@
 import nonebot
 from nonebot import get_plugin_config
-from nonebot.compat import PYDANTIC_V2, ConfigDict
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from yarl import URL
 
 global_config = nonebot.get_driver().config
@@ -10,12 +9,7 @@ ThemeName = str
 
 
 class PlugConfig(BaseModel):
-    if PYDANTIC_V2:
-        model_config = ConfigDict(populate_by_name=True)
-    else:
-
-        class Config:
-            allow_population_by_field_name = True
+    model_config = ConfigDict(populate_by_name=True)
 
     bison_config_path: str = ""
     bison_use_pic: bool = Field(

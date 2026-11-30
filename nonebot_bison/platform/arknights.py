@@ -5,7 +5,6 @@ from typing import Any, ClassVar
 
 from bs4 import BeautifulSoup as bs
 from httpx import AsyncClient
-from nonebot.compat import type_validate_python
 from pydantic import BaseModel, Field
 from yarl import URL
 
@@ -113,7 +112,7 @@ class Arknights(NewMessage):
     async def get_sub_list(self, _) -> list[BulletinListItem]:
         client = await self.ctx.get_client()
         raw_data = await client.get("https://ak-webview.hypergryph.com/api/game/bulletinList?target=IOS")
-        return type_validate_python(ArkBulletinListResponse, raw_data.json()).data.list
+        return ArkBulletinListResponse.model_validate(raw_data.json()).data.list
 
     def get_id(self, post: BulletinListItem) -> Any:
         return post.cid
@@ -131,7 +130,7 @@ class Arknights(NewMessage):
     async def parse(self, raw_post: BulletinListItem) -> Post:
         client = await self.ctx.get_client()
         raw_data = await client.get(f"https://ak-webview.hypergryph.com/api/game/bulletin/{self.get_id(post=raw_post)}")
-        data = type_validate_python(ArkBulletinResponse, raw_data.json()).data
+        data = ArkBulletinResponse.model_validate(raw_data.json()).data
 
         def title_escape(text: str) -> str:
             return text.replace("\\n", " - ")

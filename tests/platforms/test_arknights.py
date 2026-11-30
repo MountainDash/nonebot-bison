@@ -1,7 +1,6 @@
 from time import time
 
 from httpx import Response
-from nonebot.compat import model_dump, type_validate_python
 from nonebug.app import App
 import pytest
 import respx
@@ -50,8 +49,7 @@ async def test_url_parse(app: App):
     cid_router = respx.get("https://ak-webview.hypergryph.com/api/game/bulletin/1")
 
     def make_bulletin_obj(jump_link: str):
-        return type_validate_python(
-            BulletinData,
+        return BulletinData.model_validate(
             {
                 "cid": "1",
                 "displayType": 1,
@@ -77,7 +75,7 @@ async def test_url_parse(app: App):
         )
 
     def make_response(b: BulletinData):
-        return Response(200, json=model_dump(ArkBulletinResponse(code=0, msg="", data=b), by_alias=True))
+        return Response(200, json=ArkBulletinResponse(code=0, msg="", data=b).model_dump(by_alias=True))
 
     b1 = make_bulletin_obj("")
     assert b1.jump_link == ""

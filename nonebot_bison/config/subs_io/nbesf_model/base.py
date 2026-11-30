@@ -1,8 +1,7 @@
 from abc import ABC
 
-from nonebot.compat import PYDANTIC_V2, ConfigDict
 from nonebot_plugin_saa.registries import AllSupportedPlatformTarget as UserInfo
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from nonebot_bison.types import Category, Tag
 
@@ -11,12 +10,7 @@ class NBESFBase(BaseModel, ABC):
     version: int  # 表示nbesf格式版本，有效版本从1开始
     groups: list = []
 
-    if PYDANTIC_V2:
-        model_config = ConfigDict(from_attributes=True)
-    else:
-
-        class Config:
-            orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class SubReceipt(BaseModel):

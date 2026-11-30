@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, Literal, TypedDict
 
-from nonebot.compat import PYDANTIC_V2, ConfigDict
+from pydantic import ConfigDict
 
 if TYPE_CHECKING:
     from nonebot.adapters.onebot.v11 import GroupMessageEvent, PrivateMessageEvent
@@ -37,12 +37,7 @@ def fake_group_message_event(**field) -> "GroupMessageEvent":
         )
         to_me: bool = False
 
-        if PYDANTIC_V2:
-            model_config = ConfigDict(extra="forbid")
-        else:
-
-            class Config:
-                extra = "forbid"
+        model_config = ConfigDict(extra="forbid")
 
     return FakeEvent(**field)
 
@@ -68,12 +63,7 @@ def fake_private_message_event(**field) -> "PrivateMessageEvent":
         sender: Sender = Sender(nickname="test")
         to_me: bool = False
 
-        if PYDANTIC_V2:
-            model_config = ConfigDict(extra="forbid")
-        else:
-
-            class Config:
-                extra = "forbid"
+        model_config = ConfigDict(extra="forbid")
 
     return FakeEvent(**field)
 

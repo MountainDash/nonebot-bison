@@ -1,4 +1,6 @@
+import os
 from pathlib import Path
+import platform
 from shutil import rmtree
 import sys
 
@@ -12,15 +14,37 @@ from sqlalchemy import delete
 from .utils import AppReq
 
 
+def _get_playwright_storage_path() -> Path | None:
+    if env_path := os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        if env_path == "0":
+            return None
+        return Path(env_path).expanduser().resolve()
+    system = platform.system()
+    home_dir = Path.home()
+    if system == "Windows":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or (home_dir / "AppData" / "Local"))
+        return local_app_data / "ms-playwright"
+    if system == "Darwin":
+        return home_dir / "Library" / "Caches" / "ms-playwright"
+    if system == "Linux":
+        cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (home_dir / ".cache"))
+        return cache_home / "ms-playwright"
+    return None
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    config.stash[NONEBOT_INIT_KWARGS] = {
+    init_kwargs: dict[str, object] = {
         "datastore_database_url": "sqlite+aiosqlite:///:memory:",
         "superusers": {"10001"},
         "command_start": {""},
         "log_level": "TRACE",
         "bison_use_browser": True,
-        "htmlrender_ci_mode": True,
+        "render_backend": "playwright",
+        "render_playwright": {"skip_browser_install": True},
     }
+    if storage_path := _get_playwright_storage_path():
+        init_kwargs["render_storage_path"] = storage_path
+    config.stash[NONEBOT_INIT_KWARGS] = init_kwargs
 
 
 @pytest.fixture(scope="session", autouse=True)

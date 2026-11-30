@@ -158,4 +158,3 @@ executionEnvironments = [
   ] },
   { root = "./" },
 ]
-defineConstant = { PYDANTIC_V2 = true }

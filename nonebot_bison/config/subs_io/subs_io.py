@@ -2,7 +2,6 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import cast
 
-from nonebot.compat import type_validate_python
 from nonebot.log import logger
 from nonebot_plugin_datastore.db import create_session
 from nonebot_plugin_saa import PlatformTarget
@@ -40,7 +39,7 @@ async def subscribes_export(selector: Callable[[Select], Select]) -> v3.SubGroup
     user_id_sub_dict: dict[int, list[v3.SubPayload]] = defaultdict(list)
 
     for sub in sub_data:
-        sub_paylaod = type_validate_python(v3.SubPayload, sub)
+        sub_paylaod = v3.SubPayload.model_validate(sub)
         user_id_sub_dict[sub.user_id].append(sub_paylaod)
 
     for user in user_data:
@@ -63,7 +62,7 @@ async def subscribes_export(selector: Callable[[Select], Select]) -> v3.SubGroup
 
     cookie_target_dict: dict[Cookie, list[v3.Target]] = defaultdict(list)
     for cookie_target in cookie_target_data:
-        target_payload = type_validate_python(v3.Target, cookie_target.target)
+        target_payload = v3.Target.model_validate(cookie_target.target)
         cookie_target_dict[cookie_target.cookie].append(target_payload)
 
     def cookie_transform(cookie: Cookie, targets: list[v3.Target]) -> v3.Cookie:

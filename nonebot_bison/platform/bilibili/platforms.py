@@ -6,11 +6,9 @@ from typing_extensions import Self
 
 from httpx import AsyncClient
 from nonebot import logger
-from nonebot.compat import type_validate_json, type_validate_python
 from pydantic import BaseModel, Field, ValidationError
 from yarl import URL
 
-from nonebot_bison.compat import model_rebuild
 from nonebot_bison.platform.platform import CategoryNotRecognize, CategoryNotSupport, NewMessage, StatusChange
 from nonebot_bison.post.post import Post
 from nonebot_bison.types import ApiError, Category, RawPost, Tag, Target
@@ -72,7 +70,7 @@ class Bilibili(NewMessage):
     async def get_target_name(cls, client: AsyncClient, target: Target) -> str | None:
         res = await client.get("https://api.live.bilibili.com/live_user/v1/Master/info", params={"uid": target})
         res.raise_for_status()
-        res_data = type_validate_json(UserAPI, res.content)
+        res_data = UserAPI.model_validate_json(res.content)
         if res_data.code != 0:
             return None
         return res_data.data.info.uname if res_data.data else None
@@ -101,7 +99,7 @@ class Bilibili(NewMessage):
         )
         res.raise_for_status()
         try:
-            res_obj = type_validate_json(PostAPI, res.content)
+            res_obj = PostAPI.model_validate_json(res.content)
         except ValidationError as e:
             logger.exception("解析B站动态列表失败")
             logger.error(res.json())
@@ -187,7 +185,7 @@ class Bilibili(NewMessage):
                     url=URL(archive.jump_url).with_scheme("https").human_repr(),
                 )
             case LiveRecommendMajor(live_rcmd=live_rcmd):
-                live_play_info = type_validate_json(LiveRecommendMajor.Content, live_rcmd.content).live_play_info
+                live_play_info = LiveRecommendMajor.Content.model_validate_json(live_rcmd.content).live_play_info
                 return _ParsedMojarPost(
                     title=live_play_info.title,
                     content=f"{live_play_info.parent_area_name} {live_play_info.area_name}",
@@ -384,7 +382,7 @@ class Bilibililive(StatusChange):
     async def get_target_name(cls, client: AsyncClient, target: Target) -> str | None:
         res = await client.get("https://api.live.bilibili.com/live_user/v1/Master/info", params={"uid": target})
         res.raise_for_status()
-        res_data = type_validate_json(UserAPI, res.content)
+        res_data = UserAPI.model_validate_json(res.content)
         if res_data.code != 0:
             return None
         return res_data.data.info.uname if res_data.data else None
@@ -421,7 +419,7 @@ class Bilibililive(StatusChange):
         infos = []
         for target in targets:
             if target in data.keys():
-                infos.append(type_validate_python(self.Info, data[target]))
+                infos.append(self.Info.model_validate(data[target]))
             else:
                 infos.append(self._gen_empty_info(int(target)))
         return infos
@@ -549,4 +547,4 @@ class BilibiliBangumi(StatusChange):
         )
 
 
-model_rebuild(Bilibililive.Info)
+Bilibililive.Info.model_rebuild()

@@ -2,9 +2,9 @@ import datetime
 from pathlib import Path
 from typing import Any
 
-from nonebot.compat import PYDANTIC_V2, ConfigDict
 from nonebot_plugin_datastore import get_plugin_data
 from nonebot_plugin_saa import PlatformTarget
+from pydantic import ConfigDict
 from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -49,12 +49,7 @@ class ScheduleTimeWeight(Model):
 
     target: Mapped[Target] = relationship(back_populates="time_weight")
 
-    if PYDANTIC_V2:
-        model_config = ConfigDict(arbitrary_types_allowed=True)
-    else:
-
-        class Config:
-            arbitrary_types_allowed = True
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
 
 class Subscribe(Model):

@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from freezegun import freeze_time
 from httpx import URL, Response
 from loguru import logger
-from nonebot.compat import model_dump, type_validate_python
 from nonebug.app import App
 import pytest
 from pytest_mock import MockerFixture
@@ -22,7 +21,7 @@ if TYPE_CHECKING:
 def bing_dy_list(app: App):
     from nonebot_bison.platform.bilibili.models import PostAPI
 
-    return type_validate_python(PostAPI, get_json("bilibili-new.json")).data.items  # type: ignore
+    return PostAPI.model_validate(get_json("bilibili-new.json")).data.items  # type: ignore
 
 
 @pytest.fixture
@@ -44,22 +43,19 @@ def without_dynamic(app: App):
     from nonebot_bison.platform.bilibili.models import PostAPI
 
     # 先验证实际的空动态返回能否通过校验，再重新导出
-    return model_dump(
-        type_validate_python(
-            PostAPI,
-            {
-                "code": 0,
-                "ttl": 1,
-                "message": "",
-                "data": {
-                    "items": None,
-                    "has_more": 0,
-                    "next_offset": 0,
-                    "_gt_": 0,
-                },
+    return PostAPI.model_validate(
+        {
+            "code": 0,
+            "ttl": 1,
+            "message": "",
+            "data": {
+                "items": None,
+                "has_more": 0,
+                "next_offset": 0,
+                "_gt_": 0,
             },
-        )
-    )
+        }
+    ).model_dump()
 
 
 @pytest.mark.asyncio
@@ -337,7 +333,7 @@ async def test_parser(bilibili: "Bilibili"):
     from nonebot_bison.platform.bilibili.models import PostAPI, UnknownMajor
 
     test_data = get_json("bilibili-new.json")
-    res = type_validate_python(PostAPI, test_data)
+    res = PostAPI.model_validate(test_data)
     assert res.data is not None
     for item in res.data.items or []:
         assert item.modules
@@ -348,7 +344,7 @@ async def test_parser(bilibili: "Bilibili"):
 async def test_get_tag(bilibili: "Bilibili", bing_dy_list):
     from nonebot_bison.platform.bilibili.models import DynRawPost
 
-    raw_post_has_tag = type_validate_python(DynRawPost, bing_dy_list[6])
+    raw_post_has_tag = DynRawPost.model_validate(bing_dy_list[6])
 
     res1 = bilibili.get_tags(raw_post_has_tag)
     assert set(res1) == {"明日方舟", "123罗德岛！？"}
@@ -414,7 +410,7 @@ async def test_dynamic_forward(bilibili: "Bilibili", bing_dy_list: list):
 async def test_opus_mojar_parse(bilibili: "Bilibili", opus_major_raw_content: dict[str, Any]):
     from nonebot_bison.platform.bilibili.models import OPUSMajor, PostAPI
 
-    result = type_validate_python(PostAPI, opus_major_raw_content)
+    result = PostAPI.model_validate(opus_major_raw_content)
     assert result.data
     assert result.data.items
     for item in result.data.items:
@@ -430,7 +426,7 @@ async def test_opus_mojar_validate(app):
 
     content = get_json("bilibili-opus-major-object.json")
 
-    result = type_validate_python(OPUSMajor, content)
+    result = OPUSMajor.model_validate(content)
     assert isinstance(result, OPUSMajor)
     assert all(not pic.size for pic in result.opus.pics)
 
@@ -465,8 +461,6 @@ async def test_fetch_new_without_dynamic(bilibili, dummy_user_subinfo, without_d
 @pytest.mark.asyncio
 @respx.mock
 async def test_fetch_new(bilibili, dummy_user_subinfo):
-    from nonebot.compat import model_dump, type_validate_python
-
     from nonebot_bison.platform.bilibili.models import PostAPI
     from nonebot_bison.types import SubUnit, Target
 
@@ -475,11 +469,11 @@ async def test_fetch_new(bilibili, dummy_user_subinfo):
     post_router = respx.get(
         f"https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid={target}&timezone_offset=-480&offset=&features=itemOpusStyle"
     )
-    post_list = type_validate_python(PostAPI, get_json("bilibili-new.json"))
+    post_list = PostAPI.model_validate(get_json("bilibili-new.json"))
     assert post_list.data
     assert post_list.data.items
     post_0 = post_list.data.items.pop(0)
-    post_router.mock(return_value=Response(200, json=model_dump(post_list)))
+    post_router.mock(return_value=Response(200, json=post_list.model_dump()))
 
     res = await bilibili.fetch_new_post(SubUnit(target, [dummy_user_subinfo]))
     assert post_router.called
@@ -487,7 +481,7 @@ async def test_fetch_new(bilibili, dummy_user_subinfo):
 
     post_0.modules.module_author.pub_ts = int(datetime.now().timestamp())
     post_list.data.items.insert(0, post_0)
-    post_router.mock(return_value=Response(200, json=model_dump(post_list)))
+    post_router.mock(return_value=Response(200, json=post_list.model_dump()))
     res2 = await bilibili.fetch_new_post(SubUnit(target, [dummy_user_subinfo]))
     assert len(res2[0][1]) == 1
     post = res2[0][1][0]
@@ -509,8 +503,6 @@ async def test_fetch_new(bilibili, dummy_user_subinfo):
 @pytest.mark.asyncio
 @respx.mock
 async def test_fetch_new_live_rcmd(bilibili: "Bilibili", dummy_user_subinfo):
-    from nonebot.compat import model_dump, type_validate_python
-
     from nonebot_bison.platform.bilibili.models import PostAPI
     from nonebot_bison.types import SubUnit, Target
 
@@ -519,18 +511,18 @@ async def test_fetch_new_live_rcmd(bilibili: "Bilibili", dummy_user_subinfo):
     post_router = respx.get(
         f"https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space?host_mid={target}&timezone_offset=-480&offset=&features=itemOpusStyle"
     )
-    post_list = type_validate_python(PostAPI, get_json("bilibili-dynamic-live-rcmd.json"))
+    post_list = PostAPI.model_validate(get_json("bilibili-dynamic-live-rcmd.json"))
     assert post_list.data
     assert post_list.data.items
     post_0 = post_list.data.items.pop(0)
-    post_router.mock(return_value=Response(200, json=model_dump(post_list)))
+    post_router.mock(return_value=Response(200, json=post_list.model_dump()))
 
     res = await bilibili.fetch_new_post(SubUnit(target, [dummy_user_subinfo]))
     assert post_router.called
     assert len(res) == 0
     post_0.modules.module_author.pub_ts = int(datetime.now().timestamp())
     post_list.data.items.insert(0, post_0)
-    post_router.mock(return_value=Response(200, json=model_dump(post_list)))
+    post_router.mock(return_value=Response(200, json=post_list.model_dump()))
     res2 = await bilibili.fetch_new_post(SubUnit(target, [dummy_user_subinfo]))
     assert len(res2[0][1]) == 1
     post = res2[0][1][0]

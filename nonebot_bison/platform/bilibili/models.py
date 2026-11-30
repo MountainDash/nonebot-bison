@@ -1,9 +1,6 @@
 from typing import Any, Literal, TypeAlias, TypeVar
 
-from nonebot.compat import PYDANTIC_V2, ConfigDict
-from pydantic import BaseModel
-
-from nonebot_bison.compat import model_rebuild
+from pydantic import BaseModel, ConfigDict
 
 TBaseModel = TypeVar("TBaseModel", bound=type[BaseModel])
 
@@ -12,22 +9,12 @@ TBaseModel = TypeVar("TBaseModel", bound=type[BaseModel])
 # 当装饰器用时，global namespace 中还没有被装饰的类，会报错
 def model_rebuild_recurse(cls: TBaseModel) -> TBaseModel:
     """Recursively rebuild all BaseModel subclasses in the class."""
-    if not PYDANTIC_V2:
-        from inspect import getmembers, isclass
-
-        for _, sub_cls in getmembers(cls, lambda x: isclass(x) and issubclass(x, BaseModel)):
-            model_rebuild_recurse(sub_cls)
-    model_rebuild(cls)
+    cls.model_rebuild()
     return cls
 
 
 class Base(BaseModel):
-    if PYDANTIC_V2:
-        model_config = ConfigDict(from_attributes=True)
-    else:
-
-        class Config:
-            orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class APIBase(Base):

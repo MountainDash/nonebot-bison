@@ -3,10 +3,9 @@
 from functools import partial
 from typing import Any
 
-from nonebot.compat import PYDANTIC_V2, ConfigDict, model_dump, type_validate_json, type_validate_python
 from nonebot.log import logger
 from nonebot_plugin_saa.registries import AllSupportedPlatformTarget
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from nonebot_bison.config.db_config import SubscribeDupException, config
 from nonebot_bison.config.subs_io.utils import NBESFParseErr
@@ -26,12 +25,7 @@ class Target(BaseModel):
     platform_name: str
     default_schedule_weight: int
 
-    if PYDANTIC_V2:
-        model_config = ConfigDict(from_attributes=True)
-    else:
-
-        class Config:
-            orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class SubPayload(BaseModel):
@@ -41,12 +35,7 @@ class SubPayload(BaseModel):
     tags: list[Tag]
     target: Target
 
-    if PYDANTIC_V2:
-        model_config = ConfigDict(from_attributes=True)
-    else:
-
-        class Config:
-            orm_mode = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class SubPack(BaseModel):
@@ -84,7 +73,7 @@ async def subs_receipt_gen(nbesf_data: SubGroup):
                 tags=sub.tags,
             )
             try:
-                await config.add_subscribe(receipt.user, **model_dump(receipt, exclude={"user"}))
+                await config.add_subscribe(receipt.user, **receipt.model_dump(exclude={"user"}))
             except SubscribeDupException:
                 logger.warning(f"！添加订阅条目 {receipt!r} 失败: 相同的订阅已存在")
             except Exception as e:
@@ -96,9 +85,9 @@ async def subs_receipt_gen(nbesf_data: SubGroup):
 def nbesf_parser(raw_data: Any) -> SubGroup:
     try:
         if isinstance(raw_data, str):
-            nbesf_data = type_validate_json(SubGroup, raw_data)
+            nbesf_data = SubGroup.model_validate_json(raw_data)
         else:
-            nbesf_data = type_validate_python(SubGroup, raw_data)
+            nbesf_data = SubGroup.model_validate(raw_data)
 
     except Exception as e:
         logger.error("数据解析失败，该数据格式可能不满足NBESF格式标准！")

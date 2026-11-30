@@ -12,10 +12,9 @@ from httpx import AsyncClient
 import jinja2
 from nonebot_plugin_saa import Image, MessageSegmentFactory, Text
 from PIL import Image as PILImage
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from yarl import URL
 
-from nonebot_bison.compat import model_validator
 from nonebot_bison.theme import Theme, ThemeRenderError, ThemeRenderUnsupportError
 from nonebot_bison.theme.utils import convert_to_qr, web_embed_image
 from nonebot_bison.utils import is_pics_mergable, pic_merge

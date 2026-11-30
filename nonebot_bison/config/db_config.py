@@ -3,7 +3,6 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, time
 
-from nonebot.compat import model_dump
 from nonebot_plugin_datastore import create_session
 from nonebot_plugin_saa import PlatformTarget
 from sqlalchemy import delete, func, select
@@ -47,10 +46,10 @@ class DBConfig:
         tags: list[Tag],
     ):
         async with create_session() as session:
-            db_user_stmt = select(User).where(User.user_target == model_dump(user))
+            db_user_stmt = select(User).where(User.user_target == user.model_dump())
             db_user: User | None = await session.scalar(db_user_stmt)
             if not db_user:
-                db_user = User(user_target=model_dump(user))
+                db_user = User(user_target=user.model_dump())
                 session.add(db_user)
             db_target_stmt = select(Target).where(Target.platform_name == platform_name).where(Target.target == target)
             db_target: Target | None = await session.scalar(db_target_stmt)
@@ -77,7 +76,7 @@ class DBConfig:
         async with create_session() as session:
             query_stmt = (
                 select(Subscribe)
-                .where(User.user_target == model_dump(user))
+                .where(User.user_target == user.model_dump())
                 .join(User)
                 .options(selectinload(Subscribe.target))
             )
@@ -96,7 +95,7 @@ class DBConfig:
 
     async def del_subscribe(self, user: PlatformTarget, target: str, platform_name: str):
         async with create_session() as session:
-            user_obj = await session.scalar(select(User).where(User.user_target == model_dump(user)))
+            user_obj = await session.scalar(select(User).where(User.user_target == user.model_dump()))
             target_obj = await session.scalar(
                 select(Target).where(Target.platform_name == platform_name, Target.target == target)
             )
@@ -122,7 +121,7 @@ class DBConfig:
             subscribe_obj: Subscribe = await sess.scalar(
                 select(Subscribe)
                 .where(
-                    User.user_target == model_dump(user),
+                    User.user_target == user.model_dump(),
                     Target.target == target,
                     Target.platform_name == platform_name,
                 )

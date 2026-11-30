@@ -89,6 +89,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai
 
 RUN echo "📦 Installing playwright..." && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends libatomic1 && \
+    rm -rf /var/lib/apt/lists/* && \
     uvx playwright install --with-deps chromium && \
     echo "✅ Playwright installed successfully"
 
@@ -148,6 +151,7 @@ RUN echo "📦 Installing system dependencies..." && \
         fonts-freefont-ttf \
         libasound2 \
         libasound2-data \
+        libatomic1 \
         libatk-bridge2.0-0 \
         libatk1.0-0 \
         libatspi2.0-0 \

@@ -229,7 +229,11 @@ class Config(metaclass=Singleton):
         return res
 
 
-def start_up():
+def start_up(with_send_cache: bool = True):
+    """把 tinydb 中的数据升到最新版本
+
+    :param with_send_cache: 是否顺便刷新发送缓存, 迁移旧数据时不需要
+    """
     config = Config()
     if not config.available:
         return
@@ -250,4 +254,5 @@ def start_up():
                 config.user_target.update({"subs": subs}, doc_ids=[conf_id])
         config.kv_config.update({"value": config.migrate_version}, version_query)
         # do migration
-    config.update_send_cache()
+    if with_send_cache:
+        config.update_send_cache()

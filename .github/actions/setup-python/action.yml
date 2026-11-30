@@ -36,5 +36,5 @@ runs:
 
     - name: Install Playwright
       if: ${{ inputs.install-playwright == 'true' }}
-      run: uv run playwright install
+      run: uv run playwright install --with-deps chromium
       shell: bash

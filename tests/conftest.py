@@ -16,15 +16,19 @@ from .utils import AppReq
 
 def _get_playwright_storage_path() -> Path | None:
     if env_path := os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
-        return Path(env_path)
+        if env_path == "0":
+            return None
+        return Path(env_path).expanduser().resolve()
     system = platform.system()
     home_dir = Path.home()
     if system == "Windows":
-        return home_dir / "AppData" / "Local" / "ms-playwright"
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or (home_dir / "AppData" / "Local"))
+        return local_app_data / "ms-playwright"
     if system == "Darwin":
         return home_dir / "Library" / "Caches" / "ms-playwright"
     if system == "Linux":
-        return home_dir / ".cache" / "ms-playwright"
+        cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (home_dir / ".cache"))
+        return cache_home / "ms-playwright"
     return None
 
 

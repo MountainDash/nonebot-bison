@@ -2,6 +2,8 @@
 
 courier 定义 `Store` Protocol，自带实现基于 SQLAlchemy 2.0 async **Core**（不用 ORM），`AsyncEngine` 由宿主注入。courier 与 bison 各自拥有自己的表和迁移，不共享 schema、互不 join；两者可以在同一个 SQLAlchemy connection/transaction 中完成一次业务原子写入。
 
+**注入的是宿主手中那一个运行时（显式分配器原则）。** courier 用到数据库的地方一律显式要求注入：交进来的必须是宿主（bison 及其 orm 工具链）自己管理的那一个 `AsyncEngine`；courier 永不创建 engine、不提供默认 engine、不自带连接池，实现构造签名里 engine 是必填参数。类型面直接锚定 SQLAlchemy 的公开对象（`AsyncEngine` / `AsyncConnection`），不另造更窄的包装接口——正因为 bison 与 courier 类型同源，「同一运行时、统一管理」才在类型上可见；多一层包装只会把这份同源性藏起来。任何具体数据库（sqlite / pgsql / …）都不写死：Protocol 与实现不得出现方言名、连接串或 journal 参数，方言由被注入的 engine 决定。
+
 **每次站点结果都必须统一原子结算。** 父 Receipt、信道 head 推进、全部子包裹与去重、下一跳或重试时间、终态与死信记录必须在同一事务中提交。业务校验拒绝时丢弃全部输出，但提交父 DEAD 与 head 推进；存储/系统失败才整体回滚并保持 head。网络请求、渲染和聊天发送等外部副作用不得放进这个数据库事务；运行时唤醒只能在提交成功后发出。
 
 bison 的源调度、内容去重、游标推进与 courier 入队需要原子完成时，由 bison 开启事务并传入 connection，courier Store 参与而不接管该事务。共享事务不意味着共享表结构或跨 schema 查询。

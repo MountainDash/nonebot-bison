@@ -92,7 +92,7 @@ register(address, station, *, channel, resource, kind, side_effecting=False)
 - `address`、`kind` 与 `resource` 必须显式给出。`resource` 是 `Parcel -> str` 选择器，不是注册期固定资源值。
 - `channel` 是站点声明的资源画像名称，供装配校验与 inspect 使用；实际信道键仍是入队时算出的 `resource`。`side_effecting=True` 表示调用可能产生不可撤回的外部结果，发送站必须声明。
 - 一条信道可以承载多个地址的包裹，实现不得假设「信道 ↔ 地址」一一对应。
-- `register()` 在 `run()` 或宿主组合调度启动后直接抛 `RuntimeError`。
+- 站点须在调用 `runtime.start(host_tg)` 前注册。启动开始后调用 `register()` 直接抛 `RuntimeError`。
 
 启动期一次性校验，失败时列出全部缺失项并拒绝启动：
 
@@ -260,7 +260,9 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 ## 13. 启动与关闭
 
-启动时先加载并校验全部注册，再执行**中断恢复事务**，最后启动宿主组合调度；此时注册表冻结。
+统一的公开启动入口是 `await runtime.start(host_tg)`；`host_tg` 是宿主已进入的 `anyio.abc.TaskGroup`。内部通过 `await host_tg.start(self._run)` 启动运输服务。只有注册校验成功并冻结、**中断恢复事务**已提交、调度与唯一 worker 已就绪，`_run` 才调用 `task_status.started()`；就绪前失败，`start` 向调用方抛出异常，不留下后台 worker。
+
+服务在自己的子任务组中管理长驻工作。单次投递在 worker 的调用作用域内 `await`，必须并行的短工作在该次调用内创建子组并等待退出，不挂到宿主根组。取消一件包裹只影响该次执行及其子工作。宿主取消根组则覆盖整个服务。
 
 恢复事务必须处理所有遗留 `state.phase=executing` 的包裹：
 
@@ -277,7 +279,7 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 3. 给在途站点有限排干时间；超时则 cancel-and-await。
 4. 等 worker 真正退出后才返回，由 bison 继续关闭组件资源和 engine。
 
-重复 `close()` 幂等。未结算包裹留在表中，重启继续；不能留下 detached 站点任务。
+`await runtime.close()` 只停止并等待运输服务自己的任务，不能取消或退出 `host_tg`；正常关闭后宿主仍能用该组启动其他任务。重复关闭幂等。未结算包裹留在表中，重启继续；不能留下 detached 站点任务。
 
 ## 14. 交付边界
 

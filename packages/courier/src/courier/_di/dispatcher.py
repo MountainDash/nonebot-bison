@@ -3,11 +3,12 @@ import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Any, cast, final, overload
+from typing import Any, assert_never, cast, final, overload
 
 from anyio import Lock, create_task_group, to_thread
 from anyio.lowlevel import checkpoint_if_cancelled
 
+from ..parcel import Parcel
 from .binding import BindingBackend, ExactKeyBindingBackend, bind_plan, bind_providers
 from .errors import (
     DependencyValidationError,
@@ -17,9 +18,11 @@ from .errors import (
     ResolutionError,
     SignatureError,
 )
+from .inputs import ParcelInput, StationInputError
 from .model import (
     BindingPlan,
     DependencyKey,
+    Depends,
     ExactProviderSpec,
     Factory,
     RegistrySnapshot,
@@ -73,15 +76,15 @@ class PreparedStation[T]:
     owner: str
     needs: tuple[DependencyKey, ...]
     _get_plan: Callable[[], BindingPlan]
-    _execute: Callable[[Mapping[str, object] | None], Awaitable[object]]
+    _execute: Callable[[Parcel | None, Mapping[str, object] | None], Awaitable[object]]
 
     @property
     def plan(self) -> BindingPlan:
         return self._get_plan()
 
-    async def __call__(self, *, overrides: Mapping[str, object] | None = None) -> T:
+    async def __call__(self, parcel: Parcel | None = None, *, overrides: Mapping[str, object] | None = None) -> T:
         # Override values depend on the individual parameter names; T comes from prepare_station.
-        return cast("T", await self._execute(overrides))
+        return cast("T", await self._execute(parcel, overrides))
 
 
 @final
@@ -119,6 +122,8 @@ class DependencyDispatcher:
     def register(self, key: object, factory: Factory, *, singleton: bool = True) -> None:
         self._ensure_mutable()
         normalized = key if isinstance(key, DependencyKey) else DependencyKey.of(key)
+        if normalized == DependencyKey.of(Parcel):
+            raise SignatureError("Parcel is supplied per delivery, not registered as a service")
         if normalized in self._providers:
             raise DuplicateProviderError(f"duplicate exact provider: {normalized}")
         self._providers[normalized] = ExactProviderSpec.from_factory(normalized, factory, singleton=singleton)
@@ -175,54 +180,80 @@ class DependencyDispatcher:
     def freeze(self) -> ValidationReport:
         self._ensure_mutable()
         report = self.validate()
-        if not report.ok:
+        if not report.is_ok:
             raise DependencyValidationError(report)
         self._frozen_specs = {spec.key: spec for spec in self._plans().snapshot.providers}
         return report
 
-    async def _call(self, index: int, overrides: Mapping[str, object] | None) -> object:
+    async def _call(self, index: int, parcel: Parcel | None, overrides: Mapping[str, object] | None) -> object:
         if self._frozen_specs is None:
             raise DispatcherNotFrozenError("freeze the dispatcher before executing a station")
         plan = self._plans().stations[index]
         explicit = {} if overrides is None else dict(overrides)
-        known = {param.name for item in (plan, *plan.dependencies) for param in item.parameters}
+        known = {
+            param.name
+            for item in (plan, *plan.dependencies)
+            for param in item.parameters
+            if not isinstance(param.source, ParcelInput)
+        }
         if unknown := explicit.keys() - known:
             raise ResolutionError(f"unknown overrides: {', '.join(sorted(unknown))}", owner=plan.owner)
-        return await self._run(plan, explicit)
+        return await self._run(plan, explicit, parcel)
 
-    async def _run(self, root: BindingPlan, overrides: Mapping[str, object]) -> object:
+    async def _run(self, root: BindingPlan, overrides: Mapping[str, object], parcel: Parcel | None = None) -> object:
         helpers = {id(plan.target): plan for plan in root.dependencies}
         cache: dict[int, object] = {}
+
+        async def derive(depends: Depends) -> object:
+            identity = id(depends.target)
+            if not depends.cache:
+                return await call(helpers[identity])
+            if identity not in cache:
+                cache[identity] = await call(helpers[identity])
+            return cache[identity]
 
         async def call(plan: BindingPlan) -> object:
             kwargs: dict[str, object] = {}
             for param, bindings in zip(plan.parameters, plan.bindings, strict=True):
-                if param.name in overrides:
+                source = param.source
+                if param.name in overrides and not isinstance(source, ParcelInput):
                     kwargs[param.name] = overrides[param.name]
                     continue
-                key = param.key
-                try:
-                    if (depends := param.depends) is None:
-                        (binding,) = bindings
-                        key = binding.provider.key
-                        value = await self._resolve_key(key)
-                    else:
-                        identity = id(depends.target)
-                        if depends.cache and identity in cache:
-                            value = cache[identity]
-                        else:
-                            value = await call(helpers[identity])
-                            if depends.cache:
-                                cache[identity] = value
-                except Exception as error:
-                    keys = (
-                        error.keys
-                        if param.depends is None and isinstance(error, ResolutionError)
-                        else _chain(key, error)
-                    )
-                    raise ResolutionError(
-                        "dependency resolution failed", owner=plan.owner, parameter=param.name, keys=keys
-                    ) from error
+                match source:
+                    case ParcelInput():
+                        if parcel is None:
+                            raise StationInputError(
+                                f"{plan.owner} parameter {param.name!r}: no current Parcel for {source.label}"
+                            )
+                        value = source.read(parcel)
+                    case Depends():
+                        try:
+                            value = await derive(source)
+                        except StationInputError as error:
+                            raise StationInputError(f"{plan.owner} parameter {param.name!r} -> {error}") from error
+                        except Exception as error:
+                            raise ResolutionError(
+                                "dependency resolution failed",
+                                owner=plan.owner,
+                                parameter=param.name,
+                                keys=_chain(param.key, error),
+                            ) from error
+                    case None:
+                        key = param.key
+                        try:
+                            (binding,) = bindings
+                            key = binding.provider.key
+                            value = await self._resolve_key(key)
+                        except Exception as error:
+                            keys = error.keys if isinstance(error, ResolutionError) else (key,)
+                            raise ResolutionError(
+                                "dependency resolution failed",
+                                owner=plan.owner,
+                                parameter=param.name,
+                                keys=keys,
+                            ) from error
+                    case _:
+                        assert_never(source)
                 kwargs[param.name] = value
             return await _invoke(plan.target, kwargs)
 

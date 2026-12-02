@@ -28,7 +28,7 @@ def bind_plan(
     def bind_one(node: BindingPlan) -> BindingPlan:
         bindings = tuple(
             tuple(candidate for backend in selected for candidate in backend.bind(parameter, snapshot))
-            if parameter.depends is None
+            if parameter.source is None
             else ()
             for parameter in node.parameters
         )

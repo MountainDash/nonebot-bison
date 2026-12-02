@@ -42,7 +42,7 @@ def _requirements(
 ) -> tuple[DependencyKey, ...]:
     edges: list[DependencyKey] = []
     for index, parameter in enumerate(plan.parameters):
-        if parameter.depends is not None:
+        if parameter.source is not None:
             continue
         candidates = plan.bindings[index] if index < len(plan.bindings) else ()
         subject = f"{plan.owner} parameter {parameter.name!r}"

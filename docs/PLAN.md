@@ -66,9 +66,10 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 3 | 为固定存储边界定义 `Store` Protocol、外部事务参与接口、`settle` / `parcel_status` 签名及零 NoneBot 依赖测试 | 1 |
 | **M1 — courier 内存语义闭环** | | |
 | 4 | 为可恢复追踪定义 `Parcel` / `Receipt`、业务 `content_hash`、lineage、路由历史、运输阶段（`waiting / held / executing`）与 `outcome_unknown`、五种状态与 JSON 往返 | 2b,3 |
+| 4b | 为按站点声明读取本次输入，在包裹模型之上实现显式 `Parcel`、载荷、metadata 与按键解包 | 4 |
 | 5 | 为按包裹冻结资源实现内存 Store、resource selector、入队幂等及同 ID 冲突检测 | 4 |
 | 6 | 为消除父子状态分叉实现统一内存 `settle`、lane 调度投影及业务拒绝提交父 DEAD/存储故障全回滚分路 | 5 |
-| 7 | 为有界进度实现单 worker、标记 `phase=executing` 的短事务、调度/执行分离、公平选择、站点超时、跨 head 的 `resource_available_at` 与可注入时钟 | 6 |
+| 7 | 为有界进度实现单 worker、标记 `phase=executing` 的短事务、调度/执行分离、公平选择、站点超时、跨 head 的 `resource_available_at` 与可注入时钟 | 4b,6 |
 | 8 | 为统一失败终态实现精确重试、错误分类、死信记录及以 `retry_of / requeue_from / generation` 关联原死信的新预算根重投 | 7 |
 | 9 | 为可重入扇出实现有序 `post_many`、稳定派生 ID、原子去重与逐输出业务校验 | 8 |
 | 10 | 为限制乘性路由实现可重设预算根、原子额度预留、直接与间接循环检测 | 9 |
@@ -175,6 +176,8 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 11. **lane 投影**：换 head 后尝试计数来自新 Receipt；`resource_available_at` 不随 head 推进清零，实际到期取资源可用时间与 head `next_attempt_at` 的较晚者；held 保留原 seq 但不占活动 head，恢复后不超车。
 12. **关闭**：closing 后 `post()` 报错；超时任务 cancel-and-await；重复 `close()` 安全。
 13. **资源冻结**：resource 在入队时固定且不含 secret；换凭证只改变新根包裹的 lane，旧 head 不被静默迁移，重投才重新计算。
+14. **站点输入（4b）**：同一站点连续或并发调用时可以共享宿主 singleton，但每次只读取当次包裹。同一来源的 `Annotated` 与默认值写法经注册后等价，冲突来源在注册时拒绝；调用时区分缺键与显式 `null`。解包失败不进入站点体，错误不回显载荷或 metadata。
+15. **输入失败结算（7/8）**：让 worker 分别处理一件已持久化但不满足输入声明的包裹，以及一次漏传当前包裹的调用。前者按 `permanent` 结算，不自动重试；后者报执行器故障，包裹不进死信、head 不推进。
 
 **停损条件**：统一 settle、顺序或隔离测试写不出来，停止业务开发，回改内核 ADR；不得用实现默契绕过。
 

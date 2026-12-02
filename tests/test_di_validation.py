@@ -151,7 +151,7 @@ def test_exact_keys_and_annotated_markers_are_distinct() -> None:
     bound, plans = _bind_graph(snapshot, (compile_plan(root),))
     report = StrictGraphValidationBackend().validate(bound, plans)
 
-    assert report.ok
+    assert report.is_ok
     (plain_binding,), (marked_binding,) = plans[0].bindings
     assert plain_binding.provider.key == DependencyKey.of(str)
     assert marked_binding.provider.key == DependencyKey.of(Annotated[str, "tenant"])
@@ -298,7 +298,7 @@ def test_diamond_is_not_a_cycle() -> None:
         )
     )
 
-    assert _validate(snapshot).ok
+    assert _validate(snapshot).is_ok
 
 
 def test_needs_match_signature_semantics_before_and_after_binding() -> None:
@@ -383,7 +383,7 @@ def test_forward_declarations_validate_without_invoking_factories() -> None:
     assert token_spec.plan.target is token_factory
     assert not hasattr(token_spec, "factory")
     snapshot = RegistrySnapshot((ExactProviderSpec.from_factory(OtherToken, other_factory), token_spec))
-    assert _validate(snapshot, compile_plan(root)).ok
+    assert _validate(snapshot, compile_plan(root)).is_ok
     assert calls == []
 
 
@@ -403,7 +403,7 @@ def test_validator_reports_the_bindings_selected_by_the_backend() -> None:
     assert [issue.code for issue in StrictGraphValidationBackend().validate(bound, plans).issues] == ["missing"]
 
     exact_bound, exact_plans = _bind_graph(snapshot, (compile_plan(root),), (ExactKeyBindingBackend(),))
-    assert StrictGraphValidationBackend().validate(exact_bound, exact_plans).ok
+    assert StrictGraphValidationBackend().validate(exact_bound, exact_plans).is_ok
 
 
 @final
@@ -427,7 +427,7 @@ def test_custom_backend_selects_real_provider_and_rejects_multiple_matches() -> 
     )
     plan = compile_plan(root)
     bound, (matched,) = _bind_graph(snapshot, (plan,), (BySelectedKey(Token),))
-    assert StrictGraphValidationBackend().validate(bound, (matched,)).ok
+    assert StrictGraphValidationBackend().validate(bound, (matched,)).is_ok
     assert matched.bindings[0][0].provider is bound.providers[0]
 
     report = _validate(snapshot, plan, backends=(BySelectedKey(Token), BySelectedKey(str)))
@@ -486,7 +486,7 @@ def test_local_signatures_are_captured_before_binding(monkeypatch: pytest.Monkey
     bound = bind_plan(plan, snapshot)
     assert bound.bindings == ((), ())
     assert bound.dependencies[0].needs == node.needs
-    assert StrictGraphValidationBackend().validate(snapshot, (bound,)).ok
+    assert StrictGraphValidationBackend().validate(snapshot, (bound,)).is_ok
 
 
 def test_duplicate_and_conflicting_depends_are_rejected() -> None:
@@ -497,14 +497,14 @@ def test_duplicate_and_conflicting_depends_are_rejected() -> None:
         pass
 
     for target in (duplicate, conflict):
-        with pytest.raises(SignatureError, match="multiple Depends"):
+        with pytest.raises(SignatureError, match="multiple input sources: Depends, Depends"):
             _ = compile_plan(target)
 
 
 def test_depends_default_is_not_an_alternative_declaration() -> None:
     default = Depends(Token)
 
-    def root(_value: Annotated[object, Depends(OtherToken)] = default) -> None:
+    def root(_value: object = default) -> None:
         pass
 
     with pytest.raises(SignatureError, match="Annotated, not a default"):

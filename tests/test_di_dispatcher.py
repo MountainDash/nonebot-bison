@@ -204,7 +204,7 @@ async def test_foreign_callable_metadata_is_not_a_provider_or_depends_marker() -
     dispatcher.register(str, lambda: "plain")
     dispatcher.register(Annotated[str, "tenant"], lambda: "tenant")
     prepared = dispatcher.prepare_station(station)
-    assert not dispatcher.validate().ok
+    assert not dispatcher.validate().is_ok
     dispatcher.register(Annotated[str, foreign], lambda: "selected")
     _ = dispatcher.freeze()
     assert await prepared() == ("selected", "tenant")
@@ -439,7 +439,7 @@ async def test_backends_are_used_before_execution_and_frozen_afterwards() -> Non
     dispatcher = DependencyDispatcher(binding_backends=())
     dispatcher.register(Token, Token)
     prepared = dispatcher.prepare_station(Box)
-    assert not dispatcher.validate().ok
+    assert not dispatcher.validate().is_ok
     validator = Validator()
     dispatcher.set_binding_backends((ExactKeyBindingBackend(),))
     dispatcher.set_validation_backend(validator)

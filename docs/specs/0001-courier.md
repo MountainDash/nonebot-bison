@@ -105,6 +105,22 @@ register(address, station, *, channel, resource, kind, side_effecting=False)
 
 DI 见 [ADR 0003](../adr/0003-di-open-vocabulary-closed-mechanism.md)。实例化 `DependencyDispatcher` 先生成不可变 `BindingPlan`，再由可插拔 `ValidationBackend` 聚合校验，成功后冻结，运行时直接执行已选定的调用计划。`BindingBackend` 负责参数匹配，`ValidationBackend` 负责全图可满足性；二者与执行器消费同一计划，不保留旧模块级 DI 或兼容入口。
 
+### 站点如何声明服务和包裹输入
+
+```python
+async def send(
+    sender: Sender,
+    content: Annotated[SendPayload, FromPayload()],
+    trace: Annotated[str | None, MetaKey("trace_id")],
+) -> None: ...
+```
+
+`Sender` 是宿主注册的服务。`current: Parcel`（不限定参数名）是当前包裹；`FromPayload()`、`FromMetadata()` 和 `MetaKey("key")` 分别从中取载荷、整份 metadata 或一个指定键。后两者不根据参数名猜键。组件适配器可以完成这一步，bison 的普通组件无需读取包裹字段。
+
+经 `prepare_station` 注册后，`content: SendPayload = FromPayload()` 与上例产生相同的输入绑定。直接调用原函数则不同：`Annotated` 写法的 `content` 是必填参数；默认值写法省略实参时，Python 传入的是标记对象，不会解包。单测原函数要显式传业务值；测试注入用 `await prepared(parcel)`。一个参数重复标记、同时使用不同来源（包括 `Depends`）、或省略解包目标的注解，都在 `prepare_station` 报 `SignatureError`。读取操作不能用作服务工厂的参数。
+
+运行时按注解使用严格 JSON 规则解码输入；Pydantic 只校验数据，不转换服务实例。缺键即失败，**即使目标类型是 `T | None`**；键存在且为 `null` 才按可空类型处理。缺包裹、缺键或类型不符均在相应站点体执行前抛 `StationInputError`，指出声明位置、参数和来源，不回显数据。
+
 ## 6. 信道与执行模型
 
 ```python
@@ -165,6 +181,7 @@ courier 可独立运行，也必须向宿主暴露单步调度、到期时间与
 - 「每站 3 次」指总共最多调用三次：首次 + 两次重试，退避为 5s / 30s。
 - `transient` 才消耗自动重试预算；`Retry-After` 与默认退避取较晚者。jitter 不得将执行时间提前到 `Retry-After` 以下。
 - `permanent`、`routing`、`fanout_exceeded` 立即进死信。
+- 站点体执行前的输入错误按原因处理，不能把所有 `StationInputError` 一律算作包裹错误。已持久化的包裹缺少必需的 metadata 键，或其中的数据不满足声明的类型，原样重试不会改变结果：按 `permanent` 统一结算 `DEAD`、耐久死信与 head 推进，不安排自动重试。若是 worker 调用需要包裹的站点却没有传入当前包裹，则是执行器接线故障：报告系统错误，保留未结算的包裹和 head，不写包裹死信，也不消耗它的重试预算。
 - `credential` 表示当前凭证不可继续使用，不盲目打满预算；进死信并等待修复后人工重投。单纯限流必须归类为带 `Retry-After` 的 `transient`。
 - 进程在站点执行中崩溃时，不伪造一次已记录失败；包裹按未结算状态重入，并接受外部副作用重复窗口。
 - Receipt 是每站尝试历史的真源；lane 只投影当前 head 的计数与错误，换 head 时不得继承上一个包裹的预算。资源可用时间不属于某个 head，必须独立保留。

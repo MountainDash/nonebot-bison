@@ -14,7 +14,7 @@
 |---|---|
 | 地址 | 站点标识，字符串。标识**哪一类处理**，不标识**哪一个对象** |
 | 包裹 | 一次投递的完整单位，含稳定的执行身份与血缘 |
-| 面单 | 当前目的地与投递状态，不含途经链 |
+| 面单 | 目的地与投递身份，包括业务内容摘要、血缘和创建时间；不记录投递状态 |
 | 投递凭据 | 状态、途经地址链、每站尝试次数、`next_attempt_at` 与最后错误 |
 | 信道 | 按**资源键**划分的运输通道，一行调度投影 |
 | 资源键 | 入队时由包裹算出并随包裹冻结的不透明字符串，决定共享顺序与节流的边界 |
@@ -28,6 +28,13 @@
 ```python
 Parcel {
   id          : str          # 确定性幂等键，不是随机值
+  waybill     : Waybill
+  payload     : 不透明        # courier 不解释，但必须可 JSON 往返
+  metadata    : dict         # 宿主随行数据，不得放运行时对象
+  receipt     : Receipt
+}
+
+Waybill {
   content_hash: str          # 业务内容摘要，不含执行血缘与调度字段
   parent_id   : str | None   # 直接来源，供审计
   root_id     : str          # 后代预算根；新预算根的 root_id 是自己的 id
@@ -35,30 +42,31 @@ Parcel {
   generation  : int          # 自动重试不增加，人工重投增加
   address     : str          # 当前目的地
   kind        : str          # 不透明标签，词汇归宿主
-  payload     : 不透明        # courier 不解释，但必须可 JSON 往返
-  metadata    : dict         # 随行数据，不得放运行时对象
   created_at  : datetime
-  receipt     : Receipt
 }
 
+ReceiptState = {status: DELIVERING, phase: waiting | held | executing, next_attempt_at: datetime | null}
+             | {status: DELIVERED}
+             | {status: DEAD}
+             | {status: CANCELLED}
+             | {status: DROPPED}
+
 Receipt {
-  status        : DELIVERING | DELIVERED | DEAD | CANCELLED | DROPPED
-  route         : list[str]              # 已途经地址，供间接循环检测
-  attempts      : dict[address, int]     # 每站独立预算
-  held          : bool         # 暂停等待，不是终态，不占用活动 head
-  attempt_in_progress : bool   # 已开始但尚未结算的执行
-  outcome_unknown     : bool   # 外部副作用可能已发生但结果不可知
-  next_attempt_at
-  last_error
-  last_error_kind
+  state           : ReceiptState
+  route           : list[str]              # 已途经地址，供间接循环检测
+  attempts        : dict[address, int]     # 每站独立预算
+  last_failure    : {kind: ErrorKind, message: str} | null
+  outcome_unknown : bool                  # 曾有外部副作用结果不可知，后续成功也不清除
 }
 ```
 
 **硬约束：整条包裹必须能 `json` 往返。** 事件、锁、连接、task、client、文件句柄与任何其他运行时对象都不许进入包裹。文件只能以符合 bison 产物协议的持久引用出现。
 
+`Parcel.new(id=..., address=..., kind=..., payload=...)` 从散装字段填面单；省略摘要时只对业务载荷求哈希，预算根默认为包裹 id。也可传 `Parcel.new(id=..., waybill=已有面单, payload=...)`；不重算该面单的摘要、时间或血缘，不能同时再传任何面单字段。两种写法产生同一种 JSON，面单字段仅出现在 `waybill` 内。
+
 状态含义：
 
-- `DELIVERING`：排队、执行或 `held` 暂停等待中，尚未产生终态。
+- `DELIVERING`：尚未产生终态。`phase` 只取 `waiting`（等待，包括退避）、`held`（暂停，不占活动 head）、`executing`（执行已开始、尚未结算）之一。暂停不清除 `next_attempt_at`；没有包裹级期限时该值为 `null`。
 - `DELIVERED`：本阶段已经正常结算。
 - `DEAD`：自动运输终止，保留审计；不直接复活。
 - `CANCELLED`：因源、订阅或目的地被删除等管理动作，在产生外部副作用前取消。
@@ -111,14 +119,14 @@ lane {
 }
 ```
 
-包裹表按 `(resource, seq)` 保序。lane 的 `head` 指向最老的**非 held** 未结算包裹；held 包裹保持原 seq 与 `DELIVERING`，恢复后按原顺序重新参与，但不阻塞同目的地的其他订阅。`head`、尝试计数与 head 错误是可重建投影；`resource_available_at` 是属于资源本身的持久事实，即使 lane 暂时为空也不能随换 head 或重建而清零。实际到期时间取 `max(head.receipt.next_attempt_at, resource_available_at)`，`next_attempt_at` 只是这个结果的调度缓存。
+包裹表按 `(resource, seq)` 保序。lane 的 `head` 指向最老的**非 held** 未结算包裹；held 包裹保持原 seq 与 `DELIVERING`，恢复后按原顺序重新参与，但不阻塞同目的地的其他订阅。`head`、尝试计数与 head 错误是可重建投影；`resource_available_at` 是属于资源本身的持久事实，即使 lane 暂时为空也不能随换 head 或重建而清零。实际到期时间取包裹期限 `head.receipt.state.next_attempt_at` 与 `resource_available_at` 中较晚的一项（无包裹期限则只看资源时间）；lane 的 `next_attempt_at` 只是这个结果的调度缓存。
 
 **当前只支持一个 worker。** 不开放 `worker_count > 1`，因此不存在两个执行者同时取同一 head 的路径。未来若开放多 worker，必须先另立 ADR，定义数据库原子 claim、owner、lease、崩溃 reclaim 与 fencing；仅限制「取 head」不构成占用。
 
 执行分为两个角色：
 
 - **调度器**：计算最早到期项、接收唤醒、选择下一条到期信道，不直接执行站点。
-- **唯一 worker**：先用一个短事务把 head 标记为 `attempt_in_progress`，再执行站点并调用统一结算；标记失败不得调用站点。该标记只用于恢复与竞态审计，不是多 worker lease。站点有有限执行超时，可取消；取消后必须等待任务真正结束。
+- **唯一 worker**：先用一个短事务把 head 的阶段记为 `executing`，再执行站点并调用统一结算；标记失败不得调用站点。该标记只用于恢复与竞态审计，不是多 worker lease。站点有有限执行超时，可取消；取消后必须等待任务真正结束。
 
 到期信道采用公平轮转，不能让持续可到期的信道饿死其他信道。承诺是「失败或卡住不得造成其他信道的**无界**阻塞」，不是物理执行上「跨信道永不等待」。
 
@@ -231,17 +239,17 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 `resource` 必须是不透明标识。bison 在出口重新脱敏，不能把这里的 `config` 自动等同于可公开配置。
 
-`parcel_status(ids)` 提供批量状态对账，供 bison GC 使用，避免跨 schema join。运输事件可用于指标和日志，但 GC 的正确性不得依赖事件零丢失；周期状态对账才是兜底。
+`parcel_status(ids)` 只投影 `receipt.state.status` 的五态标签，不展开运输阶段或失败详情。它提供批量状态对账，供 bison GC 使用，避免跨 schema join。运输事件可用于指标和日志，但 GC 的正确性不得依赖事件零丢失；周期状态对账才是兜底。
 
 ## 13. 启动与关闭
 
 启动时先加载并校验全部注册，再执行**中断恢复事务**，最后启动宿主组合调度；此时注册表冻结。
 
-恢复事务必须处理所有遗留 `attempt_in_progress=True`：
+恢复事务必须处理所有遗留 `state.phase=executing` 的包裹：
 
 - 对应 `side_effecting=True` 的站点，原子写入 `outcome_unknown=True`，因为无法排除平台已经接受结果。
 - 非 side-effecting 站点只记录一次中断执行，不伪造外部未知结果。
-- 随后清除 `attempt_in_progress`，保留原 Receipt 计数、head、路由与退避，让包裹重新参与调度。
+- 在同一恢复事务中将阶段改回 `waiting`，保留原尝试计数、head、路由与退避，让包裹重新参与调度。
 
 恢复事务提交前不得调用任何站点。进程无法在崩溃当时主动写 `outcome_unknown`，所以启动恢复是该状态迁移的必要组成部分，不是可选清理。
 

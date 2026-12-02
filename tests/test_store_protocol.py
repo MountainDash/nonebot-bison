@@ -6,7 +6,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import get_args, get_type_hints
+from typing import get_type_hints
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -53,7 +53,7 @@ class MemoryFakeStore:
         self, ids: Sequence[str], *, connection: AsyncConnection | None = None
     ) -> dict[str, ParcelStatus | None]:
         del connection
-        return {id_: (ParcelStatus("DELIVERING") if id_ in self.parcels else None) for id_ in ids}
+        return {id_: (ParcelStatus(ReceiptStatus.DELIVERING) if id_ in self.parcels else None) for id_ in ids}
 
 
 async def test_fake_store_satisfies_the_protocol_boundary() -> None:
@@ -125,14 +125,14 @@ def test_store_surface_has_no_sqlite_specific_parameters() -> None:
 def test_receipt_status_pins_the_vocabulary() -> None:
     hints = get_type_hints(ParcelStatus)
 
-    assert set(get_args(hints["status"].__value__)) == {
+    assert hints["status"] is ReceiptStatus
+    assert {status.value for status in ReceiptStatus} == {
         "DELIVERING",
         "DELIVERED",
         "DEAD",
         "CANCELLED",
         "DROPPED",
     }
-    assert set(get_args(ReceiptStatus.__value__)) == set(get_args(hints["status"].__value__))
 
 
 def test_store_module_imports_no_host_frameworks() -> None:

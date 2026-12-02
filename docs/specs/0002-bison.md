@@ -155,7 +155,7 @@ Source 到期
 | 到期项 | 真相 | 到期后做什么 |
 |---|---|---|
 | `source.next_poll_at` | bison source 表 | 入队一个抓取包裹 |
-| `Receipt.next_attempt_at` | courier，投影到 lane | 让唯一 worker 执行 head |
+| `receipt.state.next_attempt_at`（运输中） | courier，投影到 lane | 让唯一 worker 执行 head |
 
 调度器不直接等待站点；worker 执行期间，调度器仍能接收唤醒和处理数据库调度。源生产与 courier 消费不得各开一个扫描循环。
 

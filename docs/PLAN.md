@@ -65,10 +65,10 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 2b | 为运行站点直接执行冻结的绑定计划，实现实例级 singleton 与调用隔离 | 2a |
 | 3 | 为固定存储边界定义 `Store` Protocol、外部事务参与接口、`settle` / `parcel_status` 签名及零 NoneBot 依赖测试 | 1 |
 | **M1 — courier 内存语义闭环** | | |
-| 4 | 为可恢复追踪定义 `Parcel` / `Receipt`、业务 `content_hash`、lineage、路由历史、`held / attempt_in_progress / outcome_unknown`、五种状态与 JSON 往返 | 2b,3 |
+| 4 | 为可恢复追踪定义 `Parcel` / `Receipt`、业务 `content_hash`、lineage、路由历史、运输阶段（`waiting / held / executing`）与 `outcome_unknown`、五种状态与 JSON 往返 | 2b,3 |
 | 5 | 为按包裹冻结资源实现内存 Store、resource selector、入队幂等及同 ID 冲突检测 | 4 |
 | 6 | 为消除父子状态分叉实现统一内存 `settle`、lane 调度投影及业务拒绝提交父 DEAD/存储故障全回滚分路 | 5 |
-| 7 | 为有界进度实现单 worker、`attempt_in_progress` 短事务、调度/执行分离、公平选择、站点超时、跨 head 的 `resource_available_at` 与可注入时钟 | 6 |
+| 7 | 为有界进度实现单 worker、标记 `phase=executing` 的短事务、调度/执行分离、公平选择、站点超时、跨 head 的 `resource_available_at` 与可注入时钟 | 6 |
 | 8 | 为统一失败终态实现精确重试、错误分类、死信记录及以 `retry_of / requeue_from / generation` 关联原死信的新预算根重投 | 7 |
 | 9 | 为可重入扇出实现有序 `post_many`、稳定派生 ID、原子去重与逐输出业务校验 | 8 |
 | 10 | 为限制乘性路由实现可重设预算根、原子额度预留、直接与间接循环检测 | 9 |
@@ -152,7 +152,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 
 **产出**
 
-- 可 JSON 往返的 Parcel/Receipt：`content_hash / root_id / parent_id / route / retry_of / generation`、`held / attempt_in_progress / outcome_unknown` 及明确状态；`requeue_from` 是宿主选择的接入点，业务 `effective_revision` 由 bison 在 M4 合成并放入执行计划与载荷，不进入 courier 通用词汇。
+- 可 JSON 往返的 Parcel/Receipt：`content_hash / root_id / parent_id / route / retry_of / generation`、运输阶段（`waiting / held / executing`）与 `outcome_unknown` 及明确状态；`requeue_from` 是宿主选择的接入点，业务 `effective_revision` 由 bison 在 M4 合成并放入执行计划与载荷，不进入 courier 通用词汇。
 - `DELIVERING / DELIVERED / DEAD / CANCELLED / DROPPED`；后两种在内存模型中先定义，业务触发分别在 M3/M4 接线。
 - 单 worker、调度与执行分离、超时取消、公平轮转、统一 settle；`resource_available_at` 独立于 head 保存资源级等待。
 - 每站总计最多 3 次调用，退避 5s/30s；`Retry-After` 与 jitter 不互相绕过。
@@ -192,7 +192,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 
 1. M1 全部语义测试在 SQLite 上通过。
 2. 在 settle 提交前后、子行写入中、死信写入中、源调度模拟事务中注入崩溃：状态原子，无未报告损失。
-3. 分别注入平台可能已接受但本地结果不可知的 timeout、disconnect、crash：允许且只允许声明窗口内按原代重入；`attempt_in_progress` 标记后崩溃时，启动恢复事务先把 side-effecting 执行转为 `outcome_unknown` 并清除执行标记，提交前不得调用站点，恢复事务提交前后均不得重复清理或丢失 head。测试不得写成绝对「重启不重复」。
+3. 分别注入平台可能已接受但本地结果不可知的 timeout、disconnect、crash：允许且只允许声明窗口内按原代重入；`phase=executing` 落库后崩溃时，启动恢复事务先为 side-effecting 执行记录 `outcome_unknown=True` 并将阶段恢复为 `waiting`，提交前不得调用站点，恢复事务提交前后均不得重复清理或丢失 head。测试不得写成绝对「重启不重复」。
 4. 未来的 `next_attempt_at` 与 `resource_available_at` 重启后仍按时执行；推进 head 不清除资源等待，执行中崩溃不伪造一次失败计数。
 5. 重建 lane 不丢失 Receipt 中的退避、错误、尝试历史或独立 `resource_available_at`。
 6. `parcel_status(ids)` 无需跨 schema join 即可支撑外部对账。

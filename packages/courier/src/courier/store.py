@@ -8,9 +8,11 @@ concrete database backend.
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, Protocol, final
+from typing import Protocol, final
 
 from sqlalchemy.ext.asyncio import AsyncConnection
+
+from .parcel import ReceiptStatus
 
 __all__ = [
     "EnqueueOutcome",
@@ -21,8 +23,6 @@ __all__ = [
     "Store",
     "StoreError",
 ]
-
-type ReceiptStatus = Literal["DELIVERING", "DELIVERED", "DEAD", "CANCELLED", "DROPPED"]
 
 
 class StoreError(Exception):

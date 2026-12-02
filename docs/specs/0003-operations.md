@@ -9,10 +9,11 @@
 → 收集注册、解析配置、校验自然身份与组件装配
 → 为每个 Source 编译执行计划
 → 一次性列出全部缺失项，失败则拒绝启动
-→ 提交中断恢复事务：遗留 side-effecting 执行标记转为 outcome_unknown
-→ bison 启动唯一的 Source + Channel 组合调度器
-→ 注册表冻结
+→ 冻结注册表，提交中断恢复事务：遗留 side-effecting 执行标记转为 outcome_unknown
+→ 唯一的 Source + Channel 组合调度器与站点 worker 就绪，通知宿主
 ```
+
+两种宿主都只调用 `await runtime.start(host_tg)`：bison 在 NoneBot 启动钩子中传 `get_driver().task_group`；独立程序在 `async with anyio.create_task_group() as host_tg` 内传同一参数。组始终归创建它的宿主所有，不通过全局变量或 DI 取得。`start` 返回表示上面的恢复与就绪步骤已完成，而不是仅已调度后台任务。
 
 插件加载顺序不确定，因此必须在加载完后统一校验。冻结只禁止运行时动态注册，不影响启动前安装与加载子包。
 
@@ -31,7 +32,7 @@
 → 最后关闭数据库 engine
 ```
 
-`close()` 幂等。默认排干等待 10 秒只是等待上限，不意味着可以留下 detached 任务。组件必须响应取消并清理自己拥有的资源；通用流水线不识别这些资源的具体类型。
+宿主先 `await runtime.close()`，再关闭组件和 engine；运输服务不取消宿主组。默认 10 秒是从排干转入取消的期限，不保证线程在第 10 秒被强行终止。同步 callable 一旦在线程中运行，取消方仍须等待它退出；涉及外部 I/O 的同步组件需要底层超时或协作退出机制，不能靠丢弃线程假装关闭成功。
 
 未结算包裹留在存储中，重启继续。外部发送已经发生而本地未结算的关闭窗口仍可能重发，属于已声明的 at-least-once 例外。
 

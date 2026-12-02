@@ -104,7 +104,6 @@ async def test_parcel_status_reconciles_a_batch_with_absent_ids() -> None:
 
 
 def test_store_surface_has_no_sqlite_specific_parameters() -> None:
-    fake: Store[FakeParcel] = MemoryFakeStore()
     forbidden = {
         "journal_mode",
         "synchronous",
@@ -114,12 +113,14 @@ def test_store_surface_has_no_sqlite_specific_parameters() -> None:
         "check_same_thread",
     }
 
-    for method in (fake.enqueue, fake.settle, fake.parcel_status):
+    for name in ("enqueue", "settle", "parcel_status"):
+        method = getattr(Store, name)
         parameters = inspect.signature(method).parameters
-        assert not forbidden & set(parameters), method.__name__
-        assert "connection" in parameters
-        hints = get_type_hints(method)
-        assert hints["connection"] == (AsyncConnection | None)
+        assert not forbidden.intersection(parameters), name
+        connection = parameters["connection"]
+        assert connection.kind is inspect.Parameter.KEYWORD_ONLY
+        assert connection.default is None
+        assert get_type_hints(method)["connection"] == (AsyncConnection | None)
 
 
 def test_receipt_status_pins_the_vocabulary() -> None:

@@ -34,18 +34,23 @@ def _sample_time() -> datetime:
 
 
 @pytest.mark.parametrize(
-    "state",
+    ("tag", "state"),
     [
-        Delivering(),
-        Delivering(phase="held", next_attempt_at=datetime(2026, 12, 1, 12, 5, tzinfo=timezone(timedelta(hours=8)))),
-        Delivering(phase="executing"),
-        Delivered(),
-        Dead(),
-        Cancelled(),
-        Dropped(),
+        ("DELIVERING", Delivering()),
+        (
+            "DELIVERING",
+            Delivering(phase="held", next_attempt_at=datetime(2026, 12, 1, 12, 5, tzinfo=timezone(timedelta(hours=8)))),
+        ),
+        ("DELIVERING", Delivering(phase="executing")),
+        ("DELIVERED", Delivered()),
+        ("DEAD", Dead()),
+        ("CANCELLED", Cancelled()),
+        ("DROPPED", Dropped()),
     ],
 )
-def test_parcel_json_round_trip_across_all_five_statuses(state: ReceiptState) -> None:
+def test_parcel_json_round_trip_across_all_five_statuses(tag: str, state: ReceiptState) -> None:
+    adapter: TypeAdapter[ReceiptState] = TypeAdapter(ReceiptState)
+    assert type(adapter.validate_json(json.dumps({"status": tag}))) is type(state)
     receipt = Receipt(
         state=state,
         route=("fetch:rss", "render:card"),
@@ -82,26 +87,10 @@ def test_parcel_json_round_trip_across_all_five_statuses(state: ReceiptState) ->
     assert set(envelope) == {"id", "waybill", "payload", "metadata", "receipt"}
     assert envelope["waybill"] == parcel.waybill.model_dump(mode="json")
     wire = envelope["receipt"]
-    assert wire["state"]["status"] == state.status.value
+    assert wire["state"]["status"] == tag
     assert "status" not in wire
     if state.status.is_terminal:
         assert wire["state"] == {"status": state.status.value}
-
-
-@pytest.mark.parametrize(
-    ("tag", "variant"),
-    [
-        ("DELIVERING", Delivering),
-        ("DELIVERED", Delivered),
-        ("DEAD", Dead),
-        ("CANCELLED", Cancelled),
-        ("DROPPED", Dropped),
-    ],
-)
-def test_receipt_state_decodes_wire_tag_to_concrete_variant(tag: str, variant: type[ReceiptState]) -> None:
-    adapter: TypeAdapter[ReceiptState] = TypeAdapter(ReceiptState)
-    state = adapter.validate_json(json.dumps({"status": tag}))
-    assert type(state) is variant
 
 
 def test_receipt_status_terminal_classification() -> None:

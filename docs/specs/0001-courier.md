@@ -92,7 +92,7 @@ register(address, station, *, channel, resource, kind, side_effecting=False)
 - `address`、`kind` 与 `resource` 必须显式给出。`resource` 是 `Parcel -> str` 选择器，不是注册期固定资源值。
 - `channel` 是站点声明的资源画像名称，供装配校验与 inspect 使用；实际信道键仍是入队时算出的 `resource`。`side_effecting=True` 表示调用可能产生不可撤回的外部结果，发送站必须声明。
 - 一条信道可以承载多个地址的包裹，实现不得假设「信道 ↔ 地址」一一对应。
-- `register()` 在 `run()` 或宿主组合调度启动后直接抛 `RuntimeError`。
+- 站点须在调用 `runtime.start(host_tg)` 前注册。启动开始后调用 `register()` 直接抛 `RuntimeError`。
 
 启动期一次性校验，失败时列出全部缺失项并拒绝启动：
 
@@ -104,6 +104,22 @@ register(address, station, *, channel, resource, kind, side_effecting=False)
 6. `dead-letter` 的内建持久终态处理存在；通知观察者可替换，但不能替换耐久记录。
 
 DI 见 [ADR 0003](../adr/0003-di-open-vocabulary-closed-mechanism.md)。实例化 `DependencyDispatcher` 先生成不可变 `BindingPlan`，再由可插拔 `ValidationBackend` 聚合校验，成功后冻结，运行时直接执行已选定的调用计划。`BindingBackend` 负责参数匹配，`ValidationBackend` 负责全图可满足性；二者与执行器消费同一计划，不保留旧模块级 DI 或兼容入口。
+
+### 站点如何声明服务和包裹输入
+
+```python
+async def send(
+    sender: Sender,
+    content: Annotated[SendPayload, FromPayload()],
+    trace: Annotated[str | None, MetaKey("trace_id")],
+) -> None: ...
+```
+
+`Sender` 是宿主注册的服务。`current: Parcel`（不限定参数名）是当前包裹；`FromPayload()`、`FromMetadata()` 和 `MetaKey("key")` 分别从中取载荷、整份 metadata 或一个指定键。后两者不根据参数名猜键。组件适配器可以完成这一步，bison 的普通组件无需读取包裹字段。
+
+经 `prepare_station` 注册后，`content: SendPayload = FromPayload()` 与上例产生相同的输入绑定。直接调用原函数则不同：`Annotated` 写法的 `content` 是必填参数；默认值写法省略实参时，Python 传入的是标记对象，不会解包。单测原函数要显式传业务值；测试注入用 `await prepared(parcel)`。一个参数重复标记、同时使用不同来源（包括 `Depends`）、或省略解包目标的注解，都在 `prepare_station` 报 `SignatureError`。读取操作不能用作服务工厂的参数。
+
+运行时按注解使用严格 JSON 规则解码输入；Pydantic 只校验数据，不转换服务实例。缺键即失败，**即使目标类型是 `T | None`**；键存在且为 `null` 才按可空类型处理。缺包裹、缺键或类型不符均在相应站点体执行前抛 `StationInputError`，指出声明位置、参数和来源，不回显数据。
 
 ## 6. 信道与执行模型
 
@@ -165,6 +181,7 @@ courier 可独立运行，也必须向宿主暴露单步调度、到期时间与
 - 「每站 3 次」指总共最多调用三次：首次 + 两次重试，退避为 5s / 30s。
 - `transient` 才消耗自动重试预算；`Retry-After` 与默认退避取较晚者。jitter 不得将执行时间提前到 `Retry-After` 以下。
 - `permanent`、`routing`、`fanout_exceeded` 立即进死信。
+- 站点体执行前的输入错误按原因处理，不能把所有 `StationInputError` 一律算作包裹错误。已持久化的包裹缺少必需的 metadata 键，或其中的数据不满足声明的类型，原样重试不会改变结果：按 `permanent` 统一结算 `DEAD`、耐久死信与 head 推进，不安排自动重试。若是 worker 调用需要包裹的站点却没有传入当前包裹，则是执行器接线故障：报告系统错误，保留未结算的包裹和 head，不写包裹死信，也不消耗它的重试预算。
 - `credential` 表示当前凭证不可继续使用，不盲目打满预算；进死信并等待修复后人工重投。单纯限流必须归类为带 `Retry-After` 的 `transient`。
 - 进程在站点执行中崩溃时，不伪造一次已记录失败；包裹按未结算状态重入，并接受外部副作用重复窗口。
 - Receipt 是每站尝试历史的真源；lane 只投影当前 head 的计数与错误，换 head 时不得继承上一个包裹的预算。资源可用时间不属于某个 head，必须独立保留。
@@ -243,7 +260,9 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 ## 13. 启动与关闭
 
-启动时先加载并校验全部注册，再执行**中断恢复事务**，最后启动宿主组合调度；此时注册表冻结。
+统一的公开启动入口是 `await runtime.start(host_tg)`；`host_tg` 是宿主已进入的 `anyio.abc.TaskGroup`。内部通过 `await host_tg.start(self._run)` 启动运输服务。只有注册校验成功并冻结、**中断恢复事务**已提交、调度与唯一 worker 已就绪，`_run` 才调用 `task_status.started()`；就绪前失败，`start` 向调用方抛出异常，不留下后台 worker。
+
+服务在自己的子任务组中管理长驻工作。单次投递在 worker 的调用作用域内 `await`，必须并行的短工作在该次调用内创建子组并等待退出，不挂到宿主根组。取消一件包裹只影响该次执行及其子工作。宿主取消根组则覆盖整个服务。
 
 恢复事务必须处理所有遗留 `state.phase=executing` 的包裹：
 
@@ -260,7 +279,7 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 3. 给在途站点有限排干时间；超时则 cancel-and-await。
 4. 等 worker 真正退出后才返回，由 bison 继续关闭组件资源和 engine。
 
-重复 `close()` 幂等。未结算包裹留在表中，重启继续；不能留下 detached 站点任务。
+`await runtime.close()` 只停止并等待运输服务自己的任务，不能取消或退出 `host_tg`；正常关闭后宿主仍能用该组启动其他任务。重复关闭幂等。未结算包裹留在表中，重启继续；不能留下 detached 站点任务。
 
 ## 14. 交付边界
 

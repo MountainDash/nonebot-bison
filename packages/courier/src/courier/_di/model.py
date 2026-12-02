@@ -2,7 +2,12 @@ import functools
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Annotated, Self, cast, get_args, get_origin, get_type_hints, override
+from typing import Annotated, Self, TypeAliasType, get_args, get_origin, get_type_hints, override
+
+from pydantic import PydanticUserError
+
+from ..parcel import Parcel
+from .inputs import CURRENT_PARCEL, ParcelInput, compile_input, is_selector, selector_label
 
 type Factory = Callable[..., object]
 
@@ -20,8 +25,8 @@ class DuplicateProviderError(DIError):
 
 
 def callable_name(target: object) -> str:
-    module = cast("object", getattr(target, "__module__", None))
-    name = cast("object", getattr(target, "__qualname__", None)) or type(target).__qualname__
+    module = getattr(target, "__module__", None)
+    name = getattr(target, "__qualname__", None) or type(target).__qualname__
     return f"{module}.{name}" if module else str(name)
 
 
@@ -29,18 +34,18 @@ def callable_type_hints(target: Factory) -> dict[str, object]:
     """Resolve hints on the declaration behind the signature, not on its wrapper."""
 
     def unwrap(call: Factory) -> Factory:
-        return cast("Factory", inspect.unwrap(call))
+        return inspect.unwrap(call)
 
     declaration = unwrap(target)
     while isinstance(declaration, functools.partial):
-        declaration = unwrap(cast("Factory", declaration.func))
+        declaration = unwrap(declaration.func)
     if inspect.isclass(declaration):
         declaration = declaration.__init__
         if declaration is object.__init__:
             return {}
     elif not inspect.isroutine(declaration):
         declaration = type(declaration).__call__
-    return cast("dict[str, object]", get_type_hints(unwrap(declaration), include_extras=True))
+    return get_type_hints(unwrap(declaration), include_extras=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +67,7 @@ class DependencyKey:
     @classmethod
     def of(cls, annotation: object) -> Self:
         if get_origin(annotation) is Annotated:
-            base, *markers = cast("tuple[object, ...]", get_args(annotation))
+            base, *markers = get_args(annotation)
             return cls(base, tuple(marker for marker in markers if not isinstance(marker, Depends)))
         return cls(annotation)
 
@@ -77,7 +82,11 @@ class ParameterSpec:
     name: str
     key: DependencyKey
     default: object = inspect.Parameter.empty
-    depends: Depends | None = None
+    source: Depends | ParcelInput | None = None
+
+    @property
+    def depends(self) -> Depends | None:
+        return self.source if isinstance(self.source, Depends) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +101,7 @@ class BindingPlan:
 
     @property
     def needs(self) -> tuple[DependencyKey, ...]:
-        return tuple(parameter.key for parameter in self.parameters if parameter.depends is None)
+        return tuple(parameter.key for parameter in self.parameters if parameter.source is None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,8 +159,50 @@ class ValidationReport:
         object.__setattr__(self, "issues", tuple(sorted(self.issues, key=repr)))
 
     @property
-    def ok(self) -> bool:
+    def is_ok(self) -> bool:
         return not self.issues
+
+
+def _parameter(owner: str, name: str, hint: object, default: object, provider: bool) -> ParameterSpec:
+    location = f"{owner} parameter {name!r}"
+    # A named Annotated alias carries the same declaration as its inline spelling.
+    base = hint
+    marks: list[object] = []
+    visited: set[TypeAliasType] = set()
+    while True:
+        if isinstance(base, TypeAliasType) and base not in visited and get_origin(base.__value__) is Annotated:
+            visited.add(base)
+            base = base.__value__
+        if get_origin(base) is not Annotated:
+            break
+        base, *inner = get_args(base)
+        marks[:0] = inner
+    sources = [m for m in marks if isinstance(m, Depends) or is_selector(m)]
+    if is_selector(default) or isinstance(default, Depends):
+        sources.append(default)
+    if len(sources) > 1:
+        labels = ["Depends" if isinstance(m, Depends) else selector_label(m) for m in sources]
+        raise SignatureError(f"{location}: multiple input sources: {', '.join(labels)}")
+    if isinstance(default, Depends):
+        raise SignatureError(f"{location}: Depends belongs in Annotated, not a default")
+    source = sources[0] if sources else None
+    if isinstance(source, Depends):
+        if provider:
+            raise SignatureError(f"provider {owner} must not use Depends")
+        return ParameterSpec(name, DependencyKey.of(hint), default, source)
+    if source is None and hint is not Parcel:
+        return ParameterSpec(name, DependencyKey.of(hint), default)
+    if provider:
+        raise SignatureError(f"{location}: a service factory cannot consume a parcel input")
+    projection = CURRENT_PARCEL
+    if source is not None:
+        constraints = tuple(m for m in marks if not is_selector(m))
+        target = Annotated[base, *constraints] if constraints else base
+        try:
+            projection = compile_input(source, target, location)
+        except PydanticUserError as error:
+            raise SignatureError(f"{location}: unsupported input type for {selector_label(source)}") from error
+    return ParameterSpec(name, DependencyKey(base), source=projection)
 
 
 def _signature(target: Factory, *, provider: bool) -> BindingPlan:
@@ -163,21 +214,13 @@ def _signature(target: Factory, *, provider: bool) -> BindingPlan:
             raise SignatureError(f"{owner} parameter {name!r} is positional-only and cannot be injected")
         if parameter.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             raise SignatureError(f"{owner} variadic parameter {name!r} is not supported")
-        default = cast("object", parameter.default)
-        if isinstance(default, Depends):
-            raise SignatureError(f"{owner} parameter {name!r}: Depends belongs in Annotated, not a default")
+
+        default = parameter.default
         if name not in hints:
-            if default is inspect.Parameter.empty:
+            if default is inspect.Parameter.empty or is_selector(default) or isinstance(default, Depends):
                 raise SignatureError(f"{owner} parameter {name!r} has no type annotation")
             continue
-        hint = hints[name]
-        markers = cast("tuple[object, ...]", get_args(hint))[1:] if get_origin(hint) is Annotated else ()
-        local = [marker for marker in markers if isinstance(marker, Depends)]
-        if len(local) > 1:
-            raise SignatureError(f"{owner} parameter {name!r} declares multiple Depends markers")
-        if local and provider:
-            raise SignatureError(f"provider {owner} must not use Depends")
-        parameters.append(ParameterSpec(name, DependencyKey.of(hint), default, local[0] if local else None))
+        parameters.append(_parameter(owner, name, hints[name], default, provider))
     return BindingPlan(target, tuple(parameters), owner)
 
 

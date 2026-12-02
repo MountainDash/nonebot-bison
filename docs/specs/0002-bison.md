@@ -13,7 +13,9 @@ class Component[In, Out](ABC):
     async def run(self, item: In, ctx) -> Out: ...
 ```
 
-依赖用类型标注声明，由 [ADR 0003](../adr/0003-di-open-vocabulary-closed-mechanism.md) 的注入器解析。组件执行必须可取消；组件拥有并清理自己创建的 client、页面、进程或其他资源，通用流水线不需要知道这些资源的具体类型。
+通用站点适配器从本次包裹解出业务输入 `item`，从宿主容器取得声明的服务，再调用 `component.run(item, ctx)`。例如 Parser 收到 `RawPost`，不必接收 `Parcel` 或声明解包标记。输入声明见 [courier 站点规格](0001-courier.md#站点如何声明服务和包裹输入)，服务装配见 [ADR 0003](../adr/0003-di-open-vocabulary-closed-mechanism.md)。
+
+组件执行必须可取消；组件拥有并清理自己创建的 client、页面、进程或其他资源，通用流水线不需要知道这些资源的具体类型。
 
 「新增一个平台 ≈ 100 行」仍是心智模型：最简单的抓取器只写一个类 + 一个 `run`，默认链路完成其余工作。
 

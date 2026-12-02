@@ -195,8 +195,8 @@ bison 定期通过 courier 的 `parcel_status(ids)` 批量对账，然后更新�
 
 至少分别注入以下位置：
 
-1. 站点尚未执行、`attempt_in_progress` 已标记、执行中取消。
-2. 外部发送响应超时、断连、平台已接受但本地结果不可知，以及发送成功后统一结算前崩溃；重启时在恢复事务提交前后再次注入，side-effecting 的遗留 `attempt_in_progress` 必须先转为 `outcome_unknown` 才能重入。
+1. 站点尚未执行、`phase=executing` 已落库、执行中取消。
+2. 外部发送响应超时、断连、平台已接受但本地结果不可知，以及发送成功后统一结算前崩溃；重启时在恢复事务提交前后再次注入。对 side-effecting 站点，必须在同一事务中记录 `outcome_unknown=True` 并将遗留 `executing` 恢复为 `waiting`，提交后才能重入。
 3. 子包裹/去重/游标/父结算事务提交前后；业务校验拒绝必须提交父 DEAD，存储失败必须全回滚。
 4. `next_poll_at` + 抓取入队，以及到期合并时 `merge_pending` + `next_poll_at` 提交前后。
 5. artifact 文件 rename 后、DB 引用提交前。

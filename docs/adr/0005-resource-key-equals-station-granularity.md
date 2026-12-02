@@ -17,6 +17,6 @@
 - 资源选择器是必需声明；站点答不上「我和谁共享队列」，说明它的并发约束尚未想清楚。资源值只在入队时固定，不能因 provider 后续轮换而静默改变。
 - 一条信道可以承载多个地址的包裹；实现不能假设「信道 ↔ 地址」一一对应。
 - **源级时间与资源级时间分离。** 直播轮询、已完结等只推后该源的 `next_poll_at`；凭证风控与资源共享节流持久化为资源的 `resource_available_at`，包裹默认失败退避留在自己的 Receipt。`Retry-After` 必须按产生它的约束归属，不能同时随意冻结两者。
-- 实际执行时间是 `max(head.receipt.next_attempt_at, resource_available_at)`。资源时间跨 head、空 lane 与重启保留，不能由下一个包裹的 Receipt 重建或清零。
+- 实际执行时间是 `max(head.receipt.state.next_attempt_at, resource_available_at)`。资源时间跨 head、空 lane 与重启保留，不能由下一个包裹的 Receipt 重建或清零。
 - 退避取默认退避与资源级 `Retry-After` 的较晚者；jitter 不得把结果提前到 `Retry-After` 以下。
 - 资源太粗会让无关对象互相拖慢，太细会让同一凭证被并发请求；需要不同资源画像时仍拆站点，不引入多资源门控。

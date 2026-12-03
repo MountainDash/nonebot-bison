@@ -1,8 +1,8 @@
 """Storage boundary shared by courier and its hosts.
 
-The database runtime belongs to the host: implementations must accept the host's
-engine explicitly, never create their own engine or pool, and stay agnostic to the
-concrete database backend.
+Hosts construct a backend with its own required dependencies and pass the instance
+as a Store. Database backends require the host's engine; they never create their
+own engine or pool. A process-local backend needs no database runtime.
 """
 
 from collections.abc import Mapping, Sequence
@@ -77,9 +77,9 @@ class Settlement[ParcelT]:
 class Store[ParcelT](Protocol):
     """Persistence boundary for enqueueing, unified settlement, and status reconciliation.
 
-    Transaction ownership: when ``connection`` is omitted, the store opens and commits its
-    own transaction; when ``connection`` is provided, the caller owns the transaction and
-    the store must neither commit nor roll back that outer transaction.
+    A database store owns the transaction when ``connection`` is omitted. When a
+    connection is supplied, only the caller may commit or roll back. A backend that
+    cannot join that transaction must reject the call, not perform a separate write.
     """
 
     async def enqueue(self, parcel: ParcelT, *, connection: AsyncConnection | None = None) -> EnqueueOutcome:

@@ -6,7 +6,8 @@ own engine or pool. A process-local backend needs no database runtime.
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import Protocol, final
 
@@ -63,15 +64,22 @@ class ParcelStatus:
 
 @dataclass(frozen=True, slots=True)
 class Settlement[ParcelT]:
-    """Atomic write set for one completed station execution.
+    """Proposed changes for the current head, not a replacement for its stored parcel.
 
-    ``parcel`` carries the updated receipt (delivered, scheduled for retry, or dead).
-    ``produced`` holds downstream parcels emitted by a relay station in delivery order;
-    empty for terminal, retry, or dead settlements.
+    Only the parent's receipt is updated. Only normal delivery may produce children,
+    in delivery order. The resource deadline applies to the parent's frozen resource;
+    it may postpone availability, but never shorten or clear an existing constraint.
     """
 
     parcel: ParcelT
     produced: tuple[ParcelT, ...] = ()
+    resource_available_at: datetime | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if type(self.produced) is not tuple:
+            raise TypeError("produced must already be a tuple in delivery order")
+        if self.resource_available_at is not None and self.resource_available_at.utcoffset() is None:
+            raise ValueError("resource_available_at must be timezone-aware")
 
 
 class Store[ParcelT](Protocol):
@@ -91,8 +99,14 @@ class Store[ParcelT](Protocol):
         """
         ...
 
-    async def settle(self, settlement: Settlement[ParcelT], *, connection: AsyncConnection | None = None) -> None:
-        """Commit a station execution atomically: produced parcels, updated parcel receipt, and head advance."""
+    async def settle(
+        self, settlement: Settlement[ParcelT], *, connection: AsyncConnection | None = None
+    ) -> ParcelStatus:
+        """Return the parent status written by atomic settlement, not the requested status.
+
+        Rejected outputs are discarded and the parent is written as DEAD; storage faults
+        raise instead. With a caller-owned connection, the returned write is not a commit.
+        """
         ...
 
     async def parcel_status(

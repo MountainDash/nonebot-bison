@@ -1,106 +1,38 @@
-"""Store 边界的契约测试：验证协议签名与基本约束。"""
+"""Store 的事务参与接口、通用写集与宿主边界。"""
 
 import inspect
 import pathlib
 import subprocess
 import sys
-from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import get_type_hints
+from datetime import datetime, timedelta, timezone
+from typing import assert_type, get_type_hints
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from courier.store import (
-    EnqueueOutcome,
-    ParcelConflictError,
-    ParcelStatus,
-    ReceiptStatus,
-    Settlement,
-    Store,
-    StoreError,
-)
+from courier.store import ParcelStatus, ReceiptStatus, Settlement, Store
 
 
-@dataclass(frozen=True, slots=True)
-class FakeParcel:
-    id: str
-    content_hash: str
+def test_settlement_keeps_positional_outputs_and_an_optional_keyword_only_resource_deadline() -> None:
+    deadline = datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=8)))
+    relay = Settlement("parent", ("first", "second"), resource_available_at=deadline)
+    _ = assert_type(relay, Settlement[str])
+    assert relay.produced == ("first", "second")
+    assert relay.resource_available_at == deadline
+    assert Settlement("parent").resource_available_at is None
+    param = inspect.signature(Settlement).parameters["resource_available_at"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    with pytest.raises(ValueError, match="resource_available_at"):
+        _ = Settlement("parent", resource_available_at=datetime(2026, 1, 1))
 
 
-class MemoryFakeStore:
-    """最小内存桩，验证 Store 协议可被结构化满足。"""
-
-    def __init__(self) -> None:
-        self.parcels: dict[str, FakeParcel] = {}
-        self.settlements: list[Settlement[FakeParcel]] = []
-
-    async def enqueue(self, parcel: FakeParcel, *, connection: AsyncConnection | None = None) -> EnqueueOutcome:
-        del connection
-        existing = self.parcels.get(parcel.id)
-        if existing is None:
-            self.parcels[parcel.id] = parcel
-            return EnqueueOutcome.ENQUEUED
-        if existing.content_hash != parcel.content_hash:
-            raise ParcelConflictError(parcel.id, existing.content_hash, parcel.content_hash)
-        return EnqueueOutcome.ALREADY_EXISTS
-
-    async def settle(self, settlement: Settlement[FakeParcel], *, connection: AsyncConnection | None = None) -> None:
-        del connection
-        self.settlements.append(settlement)
-
-    async def parcel_status(
-        self, ids: Sequence[str], *, connection: AsyncConnection | None = None
-    ) -> dict[str, ParcelStatus | None]:
-        del connection
-        return {id_: (ParcelStatus(ReceiptStatus.DELIVERING) if id_ in self.parcels else None) for id_ in ids}
-
-
-async def test_fake_store_satisfies_the_protocol_boundary() -> None:
-    fake: Store[FakeParcel] = MemoryFakeStore()
-
-    assert await fake.enqueue(FakeParcel("p1", "hash-1")) is EnqueueOutcome.ENQUEUED
-    assert await fake.enqueue(FakeParcel("p1", "hash-1")) is EnqueueOutcome.ALREADY_EXISTS
-
-
-async def test_conflicting_content_hash_is_an_error_never_an_overwrite() -> None:
-    fake: Store[FakeParcel] = MemoryFakeStore()
-
-    assert await fake.enqueue(FakeParcel("p1", "hash-1")) is EnqueueOutcome.ENQUEUED
-    with pytest.raises(ParcelConflictError) as caught:
-        _ = await fake.enqueue(FakeParcel("p1", "hash-2"))
-
-    error = caught.value
-    assert isinstance(error, StoreError)
-    assert error.parcel_id == "p1"
-    assert error.stored_hash == "hash-1"
-    assert error.attempted_hash == "hash-2"
-
-
-async def test_settle_takes_the_whole_write_set_in_one_call() -> None:
-    fake: Store[FakeParcel] = MemoryFakeStore()
-    parcel = FakeParcel("p1", "hash-1")
-    produced = tuple(FakeParcel(f"c{index}", f"hash-{index}") for index in range(3))
-
-    await fake.settle(Settlement(parcel, produced))
-    await fake.settle(Settlement(parcel))
-
-    relay_settlement, terminal_settlement = fake.settlements
-    assert relay_settlement.parcel is parcel
-    assert relay_settlement.produced == produced
-    assert terminal_settlement.parcel is parcel
-    assert terminal_settlement.produced == ()
-
-
-async def test_parcel_status_reconciles_a_batch_with_absent_ids() -> None:
-    fake: Store[FakeParcel] = MemoryFakeStore()
-
-    _ = await fake.enqueue(FakeParcel("p1", "hash-1"))
-    status = await fake.parcel_status(["p1", "missing"])
-
-    assert status["missing"] is None
-    assert status["p1"] is not None
-    assert status["p1"].status == "DELIVERING"
+def test_unordered_or_lazy_outputs_are_not_accepted_as_a_normalized_write_set() -> None:
+    with pytest.raises(TypeError, match="produced"):
+        _ = Settlement("parent", {"child"})  # pyright: ignore[reportArgumentType]
+    iterator = iter(("child",))
+    with pytest.raises(TypeError, match="produced"):
+        _ = Settlement("parent", iterator)  # pyright: ignore[reportArgumentType]
+    assert next(iterator) == "child"
 
 
 def test_store_surface_has_no_sqlite_specific_parameters() -> None:
@@ -121,11 +53,11 @@ def test_store_surface_has_no_sqlite_specific_parameters() -> None:
         assert connection.kind is inspect.Parameter.KEYWORD_ONLY
         assert connection.default is None
         assert get_type_hints(method)["connection"] == (AsyncConnection | None)
+    assert get_type_hints(Store[str].settle)["return"] is ParcelStatus
 
 
 def test_receipt_status_pins_the_vocabulary() -> None:
     hints = get_type_hints(ParcelStatus)
-
     assert hints["status"] is ReceiptStatus
     assert {status.value for status in ReceiptStatus} == {
         "DELIVERING",
@@ -136,10 +68,14 @@ def test_receipt_status_pins_the_vocabulary() -> None:
     }
 
 
-def test_store_module_imports_no_host_frameworks() -> None:
+def test_shared_types_import_without_presets_and_memory_store_without_host_frameworks() -> None:
     code = """
 import sys
-import courier.store
+from courier.station import ResourceSelector
+from courier.store import DeadLetter, Lane, StoredParcel
+assert not any(name == 'courier.presets' or name.startswith('courier.presets.') for name in sys.modules)
+
+import courier.presets.memory_store
 forbidden = ('nonebot', 'entari', 'launart', 'satori')
 loaded = [name for name in sys.modules if name.lower().startswith(forbidden)]
 assert not loaded, loaded

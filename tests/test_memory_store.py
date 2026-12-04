@@ -6,15 +6,17 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier.parcel import Dead, Parcel, Receipt, ReceiptStatus
-from courier.presets.memory_store import MemoryStore, StoredParcel
-from courier.store import EnqueueOutcome, ParcelConflictError, ParcelStatus, StoreError
+from courier.presets.memory_store import MemoryStore
+from courier.store import EnqueueOutcome, ParcelConflictError, ParcelStatus, StoredParcel, StoreError
 
 
 async def test_selectors_freeze_resources_per_parcel_not_per_address() -> None:
     def fetch_resource(parcel: Parcel) -> str:
         return f"host#{parcel.metadata['credential_id']}"
 
-    store = MemoryStore({"fetch": fetch_resource, "refresh": fetch_resource, "render": lambda _: "renderer"})
+    store = MemoryStore(
+        {("fetch", "k"): fetch_resource, ("refresh", "k"): fetch_resource, ("render", "k"): lambda _: "renderer"}
+    )
     for id_, address, credential, resource in [
         ("first", "fetch", "account-1", "host#account-1"),
         ("rotated", "fetch", "account-2", "host#account-2"),
@@ -41,7 +43,7 @@ async def test_replay_and_conflict_preserve_first_parcel_without_reselecting() -
         calls.append(parcel.id)
         return f"lane-{len(calls)}"
 
-    store = MemoryStore({"send": select})
+    store = MemoryStore({("send", "k"): select})
     first = Parcel.new(id="p", address="send", kind="k", payload="same", parent_id="first")
     replay = Parcel.new(
         id="p", address="send", kind="k", payload="same", parent_id="different", receipt=Receipt(state=Dead())
@@ -61,7 +63,7 @@ async def test_replay_and_conflict_preserve_first_parcel_without_reselecting() -
 
 
 async def test_submitted_and_returned_parcels_do_not_alias_stored_json() -> None:
-    store = MemoryStore({"a": lambda _: "lane"})
+    store = MemoryStore({("a", "k"): lambda _: "lane"})
     parcel = Parcel.new(id="p", address="a", kind="k", payload=[1], metadata={"value": "old"})
     expected = parcel.model_copy(deep=True)
     _ = await store.enqueue(parcel)
@@ -79,7 +81,7 @@ async def test_invalid_snapshot_and_selector_failures_leave_no_row() -> None:
         assert isinstance(key, str)
         return key
 
-    store = MemoryStore({"a": select})
+    store = MemoryStore({("a", "k"): select})
     parcel = Parcel.new(id="p", address="a", kind="k", payload=None)
     with pytest.raises(KeyError, match="key"):
         _ = await store.enqueue(parcel)
@@ -96,7 +98,7 @@ async def test_invalid_snapshot_and_selector_failures_leave_no_row() -> None:
 
 
 async def test_batch_status_projects_stored_receipts_and_missing_ids() -> None:
-    store = MemoryStore({"a": lambda _: "lane"})
+    store = MemoryStore({("a", "k"): lambda _: "lane"})
     for parcel in (
         Parcel.new(id="pending", address="a", kind="k", payload=None),
         Parcel.new(id="dead", address="a", kind="k", payload=None, receipt=Receipt(state=Dead())),
@@ -113,7 +115,7 @@ async def test_new_generation_gets_its_own_resource_while_the_dead_parcel_stays_
     def select(parcel: Parcel) -> str:
         return f"host#{parcel.metadata['credential_id']}"
 
-    store = MemoryStore({"fetch": select})
+    store = MemoryStore({("fetch", "poll"): select})
     old = Parcel.new(
         id="g0",
         address="fetch",
@@ -140,7 +142,7 @@ async def test_new_generation_gets_its_own_resource_while_the_dead_parcel_stays_
 
 async def test_concurrent_replays_admit_only_one_parcel() -> None:
     parcel = Parcel.new(id="p", address="a", kind="k", payload=None)
-    store = MemoryStore({"a": lambda _: "lane"})
+    store = MemoryStore({("a", "k"): lambda _: "lane"})
     outcomes = await asyncio.gather(*(store.enqueue(parcel) for _ in range(8)))
     assert outcomes.count(EnqueueOutcome.ENQUEUED) == 1
     assert outcomes.count(EnqueueOutcome.ALREADY_EXISTS) == 7
@@ -148,7 +150,7 @@ async def test_concurrent_replays_admit_only_one_parcel() -> None:
 
 async def test_external_connection_is_rejected_before_read_or_write() -> None:
     connection = Mock(spec=AsyncConnection)
-    store = MemoryStore({"a": lambda _: "lane"})
+    store = MemoryStore({("a", "k"): lambda _: "lane"})
     parcel = Parcel.new(id="p", address="a", kind="k", payload=None)
     with pytest.raises(StoreError, match="transaction"):
         _ = await store.enqueue(parcel, connection=connection)

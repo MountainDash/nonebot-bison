@@ -6,8 +6,8 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier.parcel import Dead, Parcel, Receipt, ReceiptStatus
-from courier.presets.memory_store import MemoryStore, StoredParcel
-from courier.store import EnqueueOutcome, ParcelConflictError, ParcelStatus, StoreError
+from courier.presets.memory_store import MemoryStore
+from courier.store import EnqueueOutcome, ParcelConflictError, ParcelStatus, StoredParcel, StoreError
 
 
 async def test_selectors_freeze_resources_per_parcel_not_per_address() -> None:

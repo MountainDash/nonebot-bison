@@ -68,9 +68,13 @@ def test_receipt_status_pins_the_vocabulary() -> None:
     }
 
 
-def test_store_module_imports_no_host_frameworks() -> None:
+def test_shared_types_import_without_presets_and_memory_store_without_host_frameworks() -> None:
     code = """
 import sys
+from courier.station import ResourceSelector
+from courier.store import DeadLetter, Lane, StoredParcel
+assert not any(name == 'courier.presets' or name.startswith('courier.presets.') for name in sys.modules)
+
 import courier.presets.memory_store
 forbidden = ('nonebot', 'entari', 'launart', 'satori')
 loaded = [name for name in sys.modules if name.lower().startswith(forbidden)]

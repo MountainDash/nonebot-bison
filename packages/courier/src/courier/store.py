@@ -9,20 +9,23 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Protocol, final
+from typing import Protocol, Self, final
 
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from .parcel import ReceiptStatus
+from .parcel import Failure, Parcel, ReceiptStatus, Waybill
 
 __all__ = [
+    "DeadLetter",
     "EnqueueOutcome",
+    "Lane",
     "ParcelConflictError",
     "ParcelStatus",
     "ReceiptStatus",
     "Settlement",
     "Store",
     "StoreError",
+    "StoredParcel",
 ]
 
 
@@ -53,6 +56,48 @@ class EnqueueOutcome(Enum):
     ENQUEUED = "enqueued"
     # Same id and same content_hash: no write occurs and the stored lineage stays untouched.
     ALREADY_EXISTS = "already_exists"
+
+
+@dataclass(frozen=True, slots=True)
+class StoredParcel:
+    """The resource belongs to the stored row, not the parcel's wire format or digest."""
+
+    parcel: Parcel
+    resource: str
+
+
+@dataclass(frozen=True, slots=True)
+class Lane:
+    """The resource deadline survives head changes; the attempt and failure belong to the head."""
+
+    resource: str
+    resource_available_at: datetime | None
+    head: str | None = None
+    next_attempt_at: datetime | None = None
+    attempt_count: int = 0
+    last_failure: Failure | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeadLetter:
+    """Audit facts of the generation that ended here; never include payload or metadata."""
+
+    parcel_id: str
+    waybill: Waybill
+    route: tuple[str, ...]
+    attempt_count: int
+    last_failure: Failure | None
+
+    @classmethod
+    def from_parcel(cls, parcel: Parcel) -> Self:
+        receipt = parcel.receipt
+        return cls(
+            parcel.id,
+            parcel.waybill,
+            receipt.route,
+            receipt.attempts.get(parcel.waybill.address, 0),
+            receipt.last_failure,
+        )
 
 
 @dataclass(frozen=True, slots=True)

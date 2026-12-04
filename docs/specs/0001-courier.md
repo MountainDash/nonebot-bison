@@ -89,7 +89,7 @@ Receipt {
 register(address, station, *, channel, resource, kind, side_effecting=False)
 ```
 
-- `address`、`kind` 与 `resource` 必须显式给出。`resource` 是 `Parcel -> str` 选择器，不是注册期固定资源值。
+- `address`、`kind` 与 `resource` 必须显式给出。`resource` 是站点声明的 `courier.station.ResourceSelector`（`Parcel -> str`），不是注册期固定资源值。
 - `channel` 是站点声明的资源画像名称，供装配校验与 inspect 使用；实际信道键仍是入队时算出的 `resource`。`side_effecting=True` 表示调用可能产生不可撤回的外部结果，发送站必须声明。
 - 一条信道可以承载多个地址的包裹，实现不得假设「信道 ↔ 地址」一一对应。
 - 站点须在调用 `runtime.start(host_tg)` 前注册。启动开始后调用 `register()` 直接抛 `RuntimeError`。
@@ -230,6 +230,8 @@ pacing 分三类，不得互相覆盖：
 见 [ADR 0004](../adr/0004-store-sqlalchemy-core.md)。
 
 `Store` 负责入队、取 head、统一结算、状态查询、调度投影、死信与统计。协议约束的是已创建的实例，不统一后端构造签名。宿主选择具体实现，传入该实现要求的依赖，再把实例交给运输器。持久化实现基于 SQLAlchemy 2.0 async **Core**，必须接收宿主的 `AsyncEngine`；进程内实现不接收 engine。
+
+`courier.store` 定义可以在后端之间复用的存储数据：`StoredParcel` 是包裹与其冻结资源，`Lane` 是信道的调度视图，`DeadLetter` 是终止投递代的审计记录。共享数据类型不等于共享访问方式：`MemoryStore.read()`、`lane()`、`dead_letter()` 和 `set_held()` 是该实现的入口，不要求其他后端照搬。只有调用方确实需要所有后端承诺相同行为时，才把方法加入 `Store` 协议。
 
 courier 拥有自己的表与迁移，bison 拥有自己的表与迁移；双方共用 engine，**绝不跨 schema join**。但 bison 可以开启一个 SQLAlchemy 事务，把 connection 显式传给 Store，使以下业务写入与运输写入共享提交点：
 

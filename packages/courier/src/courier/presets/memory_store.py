@@ -1,58 +1,27 @@
 """Process-local parcel storage for a single event loop, without a database transaction."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Self, override
+from typing import override
 
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from ..parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, Parcel, Receipt, Waybill
-from ..store import EnqueueOutcome, ParcelConflictError, ParcelStatus, Settlement, Store, StoreError
+from ..parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, Parcel, Receipt
+from ..station import ResourceSelector
+from ..store import (
+    DeadLetter,
+    EnqueueOutcome,
+    Lane,
+    ParcelConflictError,
+    ParcelStatus,
+    Settlement,
+    Store,
+    StoredParcel,
+    StoreError,
+)
 
-__all__ = ["DeadLetter", "Lane", "MemoryStore", "ResourceSelector", "StoredParcel"]
-
-type ResourceSelector = Callable[[Parcel], str]
-
-
-@dataclass(frozen=True, slots=True)
-class StoredParcel:
-    """The resource belongs to the stored row, not the parcel's wire format or digest."""
-
-    parcel: Parcel
-    resource: str
-
-
-@dataclass(frozen=True, slots=True)
-class Lane:
-    resource: str
-    resource_available_at: datetime | None
-    head: str | None = None
-    next_attempt_at: datetime | None = None
-    attempt_count: int = 0
-    last_failure: Failure | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class DeadLetter:
-    """Audit facts of the generation that ended here; never include payload or metadata."""
-
-    parcel_id: str
-    waybill: Waybill
-    route: tuple[str, ...]
-    attempt_count: int
-    last_failure: Failure | None
-
-    @classmethod
-    def from_parcel(cls, parcel: Parcel) -> Self:
-        receipt = parcel.receipt
-        return cls(
-            parcel.id,
-            parcel.waybill,
-            receipt.route,
-            receipt.attempts.get(parcel.waybill.address, 0),
-            receipt.last_failure,
-        )
+__all__ = ["MemoryStore"]
 
 
 def _later(first: datetime | None, second: datetime | None) -> datetime | None:

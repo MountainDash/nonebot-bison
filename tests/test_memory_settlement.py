@@ -6,8 +6,8 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier.parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, Parcel, Receipt
-from courier.presets.memory_store import MemoryStore, StoredParcel
-from courier.store import ParcelStatus, ReceiptStatus, Settlement, Store, StoreError
+from courier.presets.memory_store import MemoryStore
+from courier.store import DeadLetter, ParcelStatus, ReceiptStatus, Settlement, Store, StoredParcel, StoreError
 
 
 def _parcel(id_: str, *, address: str = "relay", kind: str = "post", receipt: Receipt | None = None) -> Parcel:
@@ -217,7 +217,7 @@ async def test_storage_faults_leave_the_whole_previous_view_intact(shape: str, f
 
         fault = patch(target, new=project_lane)
     else:
-        fault = patch(module + "DeadLetter.from_parcel", side_effect=OSError("storage fault"))
+        fault = patch.object(DeadLetter, "from_parcel", side_effect=OSError("storage fault"))
     with fault, pytest.raises(OSError, match="storage fault"):
         _ = await store.settle(settlement)
     assert (await store.read(parent.id)).parcel == parent

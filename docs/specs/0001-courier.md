@@ -222,7 +222,7 @@ pacing 分三类，不得互相覆盖：
 
 见 [ADR 0004](../adr/0004-store-sqlalchemy-core.md)。
 
-`Store` 负责入队、取 head、统一结算、状态查询、调度投影、死信与统计。自带实现基于 SQLAlchemy 2.0 async **Core**，`AsyncEngine` 由宿主注入。
+`Store` 负责入队、取 head、统一结算、状态查询、调度投影、死信与统计。协议约束的是已创建的实例，不统一后端构造签名。宿主选择具体实现，传入该实现要求的依赖，再把实例交给运输器。持久化实现基于 SQLAlchemy 2.0 async **Core**，必须接收宿主的 `AsyncEngine`；进程内实现不接收 engine。
 
 courier 拥有自己的表与迁移，bison 拥有自己的表与迁移；双方共用 engine，**绝不跨 schema join**。但 bison 可以开启一个 SQLAlchemy 事务，把 connection 显式传给 Store，使以下业务写入与运输写入共享提交点：
 
@@ -232,6 +232,8 @@ courier 拥有自己的表与迁移，bison 拥有自己的表与迁移；双方
 - 死信重投标记 + 新投递代入队 + **仅当直接复用旧 artifact 时**的新 artifact 引用。
 
 connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison 开启与提交，courier 不在嵌套边界偷偷提交。
+
+无数据库的 `MemoryStore` 只保存进程内状态，不能参与宿主数据库事务；传入 `connection` 时必须拒绝操作，不能在外部事务回滚后留下已入队的包裹。入队先按 id 与面单摘要判重；只有首次写入才按地址调用资源选择器，将资源与包裹快照一并保存。重放和冲突都不重新选资源。选择器只返回不透明标识，不返回凭证原文；资源是存储行的字段，不改变包裹的 JSON 或业务摘要。
 
 存储契约只规定原子性、已提交状态的耐久性与恢复语义。WAL、`synchronous=FULL`、busy timeout 等属于 [运行规格](./0003-operations.md)的 SQLite 部署档案，不进入 `Store` Protocol。
 

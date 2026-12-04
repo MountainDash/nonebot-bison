@@ -22,8 +22,8 @@ def _store() -> MemoryStore:
     return MemoryStore({("relay", "post"): lambda _: "source", ("send", "report"): lambda _: "out"})
 
 
-def _children() -> tuple[Parcel, ...]:
-    return tuple(_parcel(f"c{i}", address="send", kind="report") for i in range(1, 8))
+def _children(count: int = 7) -> tuple[Parcel, ...]:
+    return tuple(_parcel(f"c{i}", address="send", kind="report") for i in range(1, count + 1))
 
 
 async def test_settlement_publishes_parent_with_ordered_children_but_never_rewrites_a_replay() -> None:
@@ -86,46 +86,62 @@ async def test_dead_child_does_not_undo_the_handoff_or_stop_its_sibling() -> Non
     assert (await store.read(parent.id)).parcel == handoff
 
 
-@pytest.mark.parametrize(
-    "reason", ["stored conflict", "batch conflict", "unknown address", "wrong kind", "invalid data"]
-)
-async def test_bad_seventh_output_commits_only_the_parent_dead_letter_and_head_advance(reason: str) -> None:
+async def test_seventh_output_conflicts_with_stored_parcel_and_rejects_the_entire_batch() -> None:
     store = _store()
     parent = _parcel("parent", receipt=Receipt(outcome_unknown=True))
     follower = _parcel("follower")
-    _ = await store.enqueue(parent)
-    _ = await store.enqueue(follower)
-    *first_six, seventh = _children()
-    if reason == "stored conflict":
-        original = Parcel.new(id=seventh.id, address="send", kind="report", payload="other")
-        _ = await store.enqueue(original)
-    elif reason == "batch conflict":
-        seventh = seventh.model_copy(update={"id": first_six[0].id})
-    elif reason == "unknown address":
-        seventh = _parcel(seventh.id, address="missing", kind="report")
-    elif reason == "wrong kind":
-        seventh = _parcel(seventh.id, address="send", kind="post")
-    else:
-        seventh.receipt.attempts["send"] = -1
-    requested = _with_receipt(parent, Receipt(state=Delivered(), route=("relay",), attempts={"relay": 2}))
+    original = _parcel("stored")
+    for parcel in (parent, follower, original):
+        _ = await store.enqueue(parcel)
+    first_six = _children(6)
+    conflict = Parcel.new(id=original.id, address="relay", kind="post", payload="different")
     until = datetime(2026, 12, 3, 12, tzinfo=UTC)
-    result = await store.settle(Settlement(requested, (*first_six, seventh), resource_available_at=until))
+    requested = _with_receipt(parent, Receipt(state=Delivered(), route=("relay",), attempts={"relay": 2}))
+    result = await store.settle(Settlement(requested, (*first_six, conflict), resource_available_at=until))
+
     assert result == ParcelStatus(ReceiptStatus.DEAD)
-    stored = (await store.read(parent.id)).parcel
-    assert isinstance(stored.receipt.state, Dead) and stored.receipt.outcome_unknown
-    failure = stored.receipt.last_failure
-    assert failure is not None
-    assert failure.kind is (ErrorKind.ROUTING if reason in {"unknown address", "wrong kind"} else ErrorKind.PERMANENT)
+    receipt = (await store.read(parent.id)).parcel.receipt
+    assert isinstance(receipt.state, Dead) and receipt.outcome_unknown
+    assert receipt.last_failure is not None and receipt.last_failure.kind is ErrorKind.PERMANENT
     dead = await store.dead_letter(parent.id)
     assert dead is not None and dead.parcel_id == parent.id and dead.waybill == parent.waybill
-    assert (dead.route, dead.attempt_count, dead.last_failure) == (("relay",), 2, failure)
+    assert (dead.route, dead.attempt_count, dead.last_failure) == (("relay",), 2, receipt.last_failure)
     source = await store.lane("source")
     assert source is not None and (source.head, source.resource_available_at) == (follower.id, until)
-    assert all(status is None for status in (await store.parcel_status([p.id for p in first_six])).values())
-    if reason == "stored conflict":
-        assert (await store.read(seventh.id)).parcel.payload == "other"
-    else:
-        assert await store.lane("out") is None
+    assert await store.read(original.id) == StoredParcel(original, "source")
+    assert await store.parcel_status([p.id for p in first_six]) == {p.id: None for p in first_six}
+    assert await store.lane("out") is None
+
+
+def _invalid_child() -> Parcel:
+    child = _parcel("child")
+    child.receipt.attempts["relay"] = -1
+    return child
+
+
+@pytest.mark.parametrize(
+    ("outputs", "kind"),
+    [
+        pytest.param(
+            (_parcel("child"), Parcel.new(id="child", address="relay", kind="post", payload="different")),
+            ErrorKind.PERMANENT,
+            id="batch-conflict",
+        ),
+        pytest.param((_parcel("child", address="missing"),), ErrorKind.ROUTING, id="unknown-address"),
+        pytest.param((_parcel("child", address="send", kind="post"),), ErrorKind.ROUTING, id="wrong-kind"),
+        pytest.param((_invalid_child(),), ErrorKind.PERMANENT, id="invalid-data"),
+    ],
+)
+async def test_rejected_outputs_record_the_failure_kind(outputs: tuple[Parcel, ...], kind: ErrorKind) -> None:
+    store = _store()
+    parent = _parcel("parent")
+    _ = await store.enqueue(parent)
+    requested = _with_receipt(parent, Receipt(state=Delivered()))
+    assert await store.settle(Settlement(requested, outputs)) == ParcelStatus(ReceiptStatus.DEAD)
+    ids = [child.id for child in outputs]
+    assert await store.parcel_status(ids) == dict.fromkeys(ids)
+    failure = (await store.read(parent.id)).parcel.receipt.last_failure
+    assert failure is not None and failure.kind is kind
 
 
 @pytest.mark.parametrize("error", [KeyError, ValueError])

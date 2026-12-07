@@ -1,7 +1,7 @@
 """Instance-owned dependency registration, validation and execution."""
 
 from ._di.binding import BindingBackend, ExactKeyBindingBackend
-from ._di.dispatcher import DependencyDispatcher, PreparedStation
+from ._di.dispatcher import DependencyDispatcher, PreparedCall
 from ._di.errors import (
     DependencyValidationError,
     DIError,
@@ -11,7 +11,7 @@ from ._di.errors import (
     ResolutionError,
     SignatureError,
 )
-from ._di.inputs import FromMetadata, FromPayload, MetaKey, StationInputError
+from ._di.inputs import FromMetadata, FromPayload, MetaKey, MissingCurrentParcelError, ParcelInputError
 from ._di.model import (
     Binding,
     BindingPlan,
@@ -45,13 +45,14 @@ __all__ = [
     "FromMetadata",
     "FromPayload",
     "MetaKey",
+    "MissingCurrentParcelError",
     "ParameterSpec",
-    "PreparedStation",
+    "ParcelInputError",
+    "PreparedCall",
     "ProviderSpec",
     "RegistrySnapshot",
     "ResolutionError",
     "SignatureError",
-    "StationInputError",
     "StrictGraphValidationBackend",
     "ValidationBackend",
     "ValidationIssue",

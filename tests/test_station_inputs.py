@@ -15,9 +15,9 @@ from courier.di import (
     FromMetadata,
     FromPayload,
     MetaKey,
+    ParcelInputError,
     ResolutionError,
     SignatureError,
-    StationInputError,
 )
 from courier.parcel import JsonValue, Parcel
 
@@ -56,8 +56,8 @@ async def test_default_sugar_and_annotated_read_the_same_typed_inputs() -> None:
         return message, metadata, channel
 
     di = DependencyDispatcher()
-    sugar = di.prepare_station(defaults)
-    annotated = di.prepare_station(markers)
+    sugar = di.prepare(defaults)
+    annotated = di.prepare(markers)
     assert sugar.needs == annotated.needs == ()
     assert di.freeze().is_ok
 
@@ -84,8 +84,8 @@ async def test_services_are_shared_but_each_call_supplies_its_own_parcel() -> No
 
     di = DependencyDispatcher()
     di.register(Sender, make_sender)
-    prepared = di.prepare_station(station)
-    only_service = di.prepare_station(service_only)
+    prepared = di.prepare(station)
+    only_service = di.prepare(service_only)
     assert prepared.needs == only_service.needs == (DependencyKey.of(Sender),)
     assert set(di.snapshot()) == {str(DependencyKey.of(Sender))}
     assert di.freeze().is_ok
@@ -110,12 +110,12 @@ async def test_strict_json_validation_keeps_alias_constraints_and_redacts_errors
         received.append(attempts)
 
     di = DependencyDispatcher()
-    prepared = di.prepare_station(station)
+    prepared = di.prepare(station)
     assert di.freeze().is_ok
     await prepared(parcel(count=2))
     for invalid in ("2", 0, "secret-value-must-not-appear"):
         delivery = parcel(count=invalid)
-        with pytest.raises(StationInputError) as caught:
+        with pytest.raises(ParcelInputError) as caught:
             await prepared(delivery)
         message = str(caught.value)
         assert all(part in message for part in (station.__qualname__, "attempts", "metadata", "count"))
@@ -128,11 +128,11 @@ async def test_nullable_metadata_requires_a_present_key() -> None:
         return label
 
     di = DependencyDispatcher()
-    prepared = di.prepare_station(station)
+    prepared = di.prepare(station)
     assert di.freeze().is_ok
     assert await prepared(parcel(tag=None)) is None
     assert await prepared(parcel(tag="present")) == "present"
-    with pytest.raises(StationInputError) as caught:
+    with pytest.raises(ParcelInputError) as caught:
         _ = await prepared(parcel(unrelated="secret"))
     message = str(caught.value)
     assert all(part in message for part in ("station", "label", "tag"))
@@ -161,7 +161,7 @@ def test_conflicting_sources_and_untyped_sugar_fail_when_preparing() -> None:
     di = DependencyDispatcher()
     for station in (duplicate, cross_annotation, cross_default, alias_conflict, local_and_input, untyped):
         with pytest.raises(SignatureError):
-            _ = di.prepare_station(station)
+            _ = di.prepare(station)
 
 
 def test_registered_factories_cannot_capture_delivery_inputs() -> None:
@@ -185,13 +185,13 @@ async def test_nested_depends_and_same_named_service_override_respect_input_boun
 
     di = DependencyDispatcher()
     di.register(Sender, Sender)
-    prepared = di.prepare_station(station)
+    prepared = di.prepare(station)
     assert prepared.needs == (DependencyKey.of(Sender),)
     assert di.freeze().is_ok
 
     sender = Sender()
     assert await prepared(parcel("real"), overrides={"value": sender}) == (sender, "real")
-    with pytest.raises(StationInputError) as caught:
+    with pytest.raises(ParcelInputError) as caught:
         _ = await prepared(parcel(False), overrides={"value": sender})
     assert all(part in str(caught.value) for part in (station.__qualname__, "derived", helper.__qualname__, "payload"))
     assert (await prepared(parcel("real"), overrides={"derived": "local override"}))[1] == "local override"
@@ -202,9 +202,9 @@ async def test_input_only_names_are_not_override_slots() -> None:
         return current.id + body
 
     di = DependencyDispatcher()
-    prepared = di.prepare_station(station)
+    prepared = di.prepare(station)
     assert di.freeze().is_ok
-    with pytest.raises(StationInputError, match="no current Parcel"):
+    with pytest.raises(ParcelInputError, match="no current Parcel"):
         _ = await prepared()
     delivery = parcel(42)
     for name, bypass in (("current", parcel("fake")), ("body", "fake")):

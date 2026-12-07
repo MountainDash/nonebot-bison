@@ -27,12 +27,12 @@ class DependencyValidationError(DIError):
 
 @final
 class DispatcherFrozenError(DIError):
-    """A mutation (register/prepare_station/replace backends/freeze again) was attempted after freeze()."""
+    """A mutation (register/prepare/replace backends/freeze again) was attempted after freeze()."""
 
 
 @final
 class DispatcherNotFrozenError(DIError):
-    """An execution entry point (station call, resolve) was attempted before freeze()."""
+    """A prepared call or service resolution was attempted before freeze()."""
 
 
 @final

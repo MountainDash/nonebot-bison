@@ -53,12 +53,16 @@ PR 描述里必须有这五行：
 
 1. **词汇边界**：参数本身就是开放词汇（如 DI 键：类型 / Annotated 别名 / DependencyKey），`object` 是诚实上限；
 2. **展示出口**：inspect、日志与网页投影，消费方是人不是类型系统；
-3. **内部管道**：类型已在别的公开签名恢复（如 `resolve[T]`、`PreparedStation[T]`），不外泄；
+3. **内部管道**：类型已在别的公开签名恢复（如 `resolve[T]`、`PreparedCall[T]`），不外泄；
 4. **已知限制**：类型系统当前表达不了（如 overrides 值按参数名对应），必须注释说明。
 
 **已知限制止步于边界**：不得沿参数传播进还能陈述不变量的下游类型。在相关性丢失的边界上用可执行检查拦下（窄而响，不变量被磨掉时当场报错）；放宽下游类型（宽而哑）或 cast（窄而哑）都是静默降级，不许。
 
 配套规则：overload 的实现签名允许 `Any`，但必须注释「类型由 overload 承载」；关闭 basedpyright 规则一律先在 `pyproject.toml` 写明理由（同硬约束 10）。
+
+## 工作方式：命名
+
+给类型命名时先问：**去掉前缀是在删重复，还是在删含义？** 模块名已给足上下文时用短名，如 `station.Output`、`station.Route`。跨模块签名可用 `Mapping[station.Route, bool]`，由模块限定说明这是站点路由；`receipt.route` 表示投递凭据的途经链。调用方遇到同名类型时可用 `as` 区分。异常名应在单独出现在 traceback 或日志里时也能说明问题，如 `InvalidStationOutput`。
 
 ## 工作方式：注释与 docstring
 

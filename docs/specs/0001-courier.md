@@ -90,7 +90,7 @@ register(address, station, *, channel, resource, kind, side_effecting=False)
 ```
 
 - `address`、`kind` 与 `resource` 必须显式给出。`resource` 是站点声明的 `courier.station.ResourceSelector`（`Parcel -> str`），不是注册期固定资源值。
-- `channel` 是站点声明的资源画像名称，供装配校验与 inspect 使用；实际信道键仍是入队时算出的 `resource`。`side_effecting=True` 表示调用可能产生不可撤回的外部结果，发送站必须声明。
+- `channel` 是站点声明的资源画像名称，供装配校验与 inspect 使用；实际信道键仍是入队时算出的 `resource`。`side_effecting=True` 表示即使本地没有收到确定结果，外部动作也可能已经发生，例如聊天平台已接受发送。纯解析、纯渲染通常取 `False`；发送站必须声明 `True`。这不是授予副作用权限、指定重试次数或宣布投递失败，而是决定执行中断、超时或断连时是否留下 `outcome_unknown`。恢复遇到未登记的路由不能当作 `False`。
 - 一条信道可以承载多个地址的包裹，实现不得假设「信道 ↔ 地址」一一对应。
 - 站点须在调用 `runtime.start(host_tg)` 前注册。启动开始后调用 `register()` 直接抛 `RuntimeError`。
 
@@ -117,9 +117,11 @@ async def send(
 
 `Sender` 是宿主注册的服务。`current: Parcel`（不限定参数名）是当前包裹；`FromPayload()`、`FromMetadata()` 和 `MetaKey("key")` 分别从中取载荷、整份 metadata 或一个指定键。后两者不根据参数名猜键。组件适配器可以完成这一步，bison 的普通组件无需读取包裹字段。
 
-经 `prepare_station` 注册后，`content: SendPayload = FromPayload()` 与上例产生相同的输入绑定。直接调用原函数则不同：`Annotated` 写法的 `content` 是必填参数；默认值写法省略实参时，Python 传入的是标记对象，不会解包。单测原函数要显式传业务值；测试注入用 `await prepared(parcel)`。一个参数重复标记、同时使用不同来源（包括 `Depends`）、或省略解包目标的注解，都在 `prepare_station` 报 `SignatureError`。读取操作不能用作服务工厂的参数。
+通过地址投递时，`content: SendPayload = FromPayload()` 与上例的 `Annotated` 写法等价；`FromMetadata()` 和 `MetaKey("key")` 也可用在默认值位置。注册表在登记时调用 `di.prepare(fn)` 准备参数，运输时才用当前包裹执行；不需要再给站点套一层 DI 装饰器。直接调用装饰后的原函数仍须显式传业务值，省略实参得到的是 Python 默认标记，不会解包。单独使用 DI 时，`di.prepare(fn)`（或 `@di.prepare`）得到可在冻结后执行的 `PreparedCall[T]`，不登记地址。重复、冲突或未标类型的输入来源在准备时即报 `SignatureError`；服务工厂不能读取逐包输入。
 
-运行时按注解使用严格 JSON 规则解码输入；Pydantic 只校验数据，不转换服务实例。缺键即失败，**即使目标类型是 `T | None`**；键存在且为 `null` 才按可空类型处理。缺包裹、缺键或类型不符均在相应站点体执行前抛 `StationInputError`，指出声明位置、参数和来源，不回显数据。
+静态检查若提示“不要在默认值中调用函数”，可先声明 `PAYLOAD = FromPayload()`，再写 `content: SendPayload = PAYLOAD`。标记不可变，这与直接写法等价。
+
+运行时按注解使用严格 JSON 规则解码输入；Pydantic 只校验数据，不转换服务实例。缺键即失败，**即使目标类型是 `T | None`**；键存在且为 `null` 才按可空类型处理。缺包裹、缺键或类型不符均在相应站点体执行前抛 `ParcelInputError`，指出声明位置、参数和来源，不回显数据。
 
 ## 6. 信道与执行模型
 
@@ -154,7 +156,11 @@ courier 可独立运行，也必须向宿主暴露单步调度、到期时间与
 
 ## 7. 站点执行与统一结算
 
-站点返回值保持 `Parcel | Iterable[Parcel] | None`；批量输出必须是有序序列，禁止以 `set` 等无序容器决定投递顺序。需要显式延期或分类错误时使用结构化结果/异常，不把业务控制流编码进 payload。
+站点的 `courier.station.Output` 是 `None`、一个包裹，或有限、有序的同步/异步包裹序列。中转站既可 `return (main, branch)`，也可在生成器中先 `yield branch`，继续处理主线，再 `yield main`。异步生成器可在两次 `yield` 之间 `await`，不可再 `return main`。每一件都在产出时取快照；禁止以 `set` 等无序容器决定投递顺序。
+
+`yield` 只声明本次投递的输出，不单独入队。假设已产出发往归档站的分支，渲染主线还未完成，此时归档站看不到分支。只有站点正常结束，所有输出才与父凭据一起结算；若主线中断或输出被拒，不能留下这次未交接的分支。结算后不同信道独立推进，不承诺跨信道的执行顺序。
+
+直接 `await courier.post(branch)` 是独立入队，不属于这次父结算；不能用它实现上述分支语义。需要显式延期或分类错误时使用结构化结果/异常，不把业务控制流编码进 payload。
 
 站点执行、网络请求、渲染与外部发送均在数据库事务外完成。执行结果只经过一个 `settle` 边界。`Settlement(parcel, produced=(), *, resource_available_at=None)` 是已经整理好的写集：`produced` 必须是按投递顺序排列的 tuple，Store 不消费站点的迭代器。只有正常交付（请求将父包裹记为 `DELIVERED`）可以产生子包裹。
 
@@ -188,7 +194,7 @@ courier 可独立运行，也必须向宿主暴露单步调度、到期时间与
 - 「每站 3 次」指总共最多调用三次：首次 + 两次重试，退避为 5s / 30s。
 - `transient` 才消耗自动重试预算；`Retry-After` 与默认退避取较晚者。jitter 不得将执行时间提前到 `Retry-After` 以下。
 - `permanent`、`routing`、`fanout_exceeded` 立即进死信。
-- 站点体执行前的输入错误按原因处理，不能把所有 `StationInputError` 一律算作包裹错误。已持久化的包裹缺少必需的 metadata 键，或其中的数据不满足声明的类型，原样重试不会改变结果：按 `permanent` 统一结算 `DEAD`、耐久死信与 head 推进，不安排自动重试。若是 worker 调用需要包裹的站点却没有传入当前包裹，则是执行器接线故障：报告系统错误，保留未结算的包裹和 head，不写包裹死信，也不消耗它的重试预算。
+- 站点体执行前的输入错误按原因处理，不能把所有 `ParcelInputError` 一律算作包裹错误。已持久化的包裹缺少必需的 metadata 键，或其中的数据不满足声明的类型，原样重试不会改变结果：按 `permanent` 统一结算 `DEAD`、耐久死信与 head 推进，不安排自动重试。若是 worker 调用需要包裹的站点却没有传入当前包裹，则是执行器接线故障：报告系统错误，保留未结算的包裹和 head，不写包裹死信，也不消耗它的重试预算。
 - `credential` 表示当前凭证不可继续使用，不盲目打满预算；进死信并等待修复后人工重投。单纯限流必须归类为带 `Retry-After` 的 `transient`。
 - 进程在站点执行中崩溃时，不伪造一次已记录失败；包裹按未结算状态重入，并接受外部副作用重复窗口。
 - Receipt 是每站尝试历史的真源；lane 只投影当前 head 的计数与错误，换 head 时不得继承上一个包裹的预算。资源可用时间不属于某个 head，必须独立保留。

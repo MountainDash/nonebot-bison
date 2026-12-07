@@ -53,6 +53,9 @@ def test_store_surface_has_no_sqlite_specific_parameters() -> None:
         assert connection.kind is inspect.Parameter.KEYWORD_ONLY
         assert connection.default is None
         assert get_type_hints(method)["connection"] == (AsyncConnection | None)
+    for name in ("waiting_heads", "begin_attempt", "recover_interrupted"):
+        parameters = inspect.signature(getattr(Store, name)).parameters
+        assert "connection" not in parameters and not forbidden.intersection(parameters), name
     assert get_type_hints(Store[str].settle)["return"] is ParcelStatus
 
 
@@ -71,8 +74,9 @@ def test_receipt_status_pins_the_vocabulary() -> None:
 def test_shared_types_import_without_presets_and_memory_store_without_host_frameworks() -> None:
     code = """
 import sys
-from courier.station import ResourceSelector
-from courier.store import DeadLetter, Lane, StoredParcel
+from courier import Courier
+from courier.station import ResourceSelector, Route
+from courier.store import DeadLetter, Lane, StoredParcel, WaitingHead
 assert not any(name == 'courier.presets' or name.startswith('courier.presets.') for name in sys.modules)
 
 import courier.presets.memory_store

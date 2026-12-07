@@ -1,6 +1,6 @@
 # courier — 运输内核
 
-零 NoneBot 依赖（[ADR 0001](../adr/0001-courier-has-no-nonebot-dependency.md)）。内核依赖白名单为 `anyio`、`sqlalchemy`（Core）与 `pydantic`，不依赖事件框架。
+零 NoneBot 依赖（[ADR 0001](../adr/0001-courier-has-no-nonebot-dependency.md)）。内核依赖白名单为 `anyio`、`sqlalchemy`（Core）、`pydantic` 和用于[实例日志](../adr/0009-courier-logger-is-injected.md)的 `loguru`，不依赖事件框架。
 
 ## 1. 职责与非职责
 
@@ -85,14 +85,37 @@ Receipt {
 
 ## 5. 注册与依赖注入
 
+`courier.station.Registry` 按地址登记站点。内存 Store 和运输器使用宿主创建的同一份注册表；需要区分其他注册表时可在导入处起别名：
+
 ```python
-register(address, station, *, channel, resource, kind, side_effecting=False)
+from loguru import logger  # 也可以传宿主已有的 Loguru logger
+
+from courier import Courier
+from courier.di import FromPayload
+from courier.presets.memory_store import MemoryStore
+from courier.station import Registry as StationRegistry
+
+registry = StationRegistry(dispatcher)  # 不传 dispatcher 则由本实例创建 DI
+store = MemoryStore(registry.resources)
+register = registry.register
+
+@register("send", channel="destination", kind="report", resource=select_resource, side_effecting=True)
+async def send(sender: Sender, content: SendPayload = FromPayload()) -> None:
+    await sender.send(content)
+
+courier = Courier(store, registry, logger=logger, delivery_timeout=30)
+await courier.start(host_tg)
+await courier.post(parcel)
 ```
 
+装饰器在定义时登记地址，返回原函数本身。`registry.register("send", send, ...)` 是等价的显式登记方式，不要对同一地址登记两次。`register` 绑定到实例，没有全局站点表；两种写法都要求显式提供地址、种类、资源画像和选择器，都受启动冻结约束。
+
+`registry.resources` 是随注册更新的只读视图，启动后不能再注册。`min_interval` 默认零；共享同一 `channel` 的声明不得给出不同的资源级间隔。`delivery_timeout` 是有限正秒数。`now=` 可注入返回带时区 `datetime` 的时钟，用于比较与保存投递和资源期限；执行超时由 AnyIO 单调时钟计量，不随日历或测试时钟跳变。
+
 - `address`、`kind` 与 `resource` 必须显式给出。`resource` 是站点声明的 `courier.station.ResourceSelector`（`Parcel -> str`），不是注册期固定资源值。
-- `channel` 是站点声明的资源画像名称，供装配校验与 inspect 使用；实际信道键仍是入队时算出的 `resource`。`side_effecting=True` 表示调用可能产生不可撤回的外部结果，发送站必须声明。
+- `channel` 是站点声明的资源画像名称，供装配校验与 inspect 使用；实际信道键仍是入队时算出的 `resource`。`side_effecting=True` 表示即使本地没有收到确定结果，外部动作也可能已经发生，例如聊天平台已接受发送。纯解析、纯渲染通常取 `False`；发送站必须声明 `True`。这不是授予副作用权限、指定重试次数或宣布投递失败，而是决定执行中断、超时或断连时是否留下 `outcome_unknown`。恢复遇到未登记的路由不能当作 `False`。
 - 一条信道可以承载多个地址的包裹，实现不得假设「信道 ↔ 地址」一一对应。
-- 站点须在调用 `runtime.start(host_tg)` 前注册。启动开始后调用 `register()` 直接抛 `RuntimeError`。
+- 站点须在调用 `courier.start(host_tg)` 前注册。启动开始后调用 `register()` 直接抛 `RuntimeError`。
 
 启动期一次性校验，失败时列出全部缺失项并拒绝启动：
 
@@ -117,9 +140,11 @@ async def send(
 
 `Sender` 是宿主注册的服务。`current: Parcel`（不限定参数名）是当前包裹；`FromPayload()`、`FromMetadata()` 和 `MetaKey("key")` 分别从中取载荷、整份 metadata 或一个指定键。后两者不根据参数名猜键。组件适配器可以完成这一步，bison 的普通组件无需读取包裹字段。
 
-经 `prepare_station` 注册后，`content: SendPayload = FromPayload()` 与上例产生相同的输入绑定。直接调用原函数则不同：`Annotated` 写法的 `content` 是必填参数；默认值写法省略实参时，Python 传入的是标记对象，不会解包。单测原函数要显式传业务值；测试注入用 `await prepared(parcel)`。一个参数重复标记、同时使用不同来源（包括 `Depends`）、或省略解包目标的注解，都在 `prepare_station` 报 `SignatureError`。读取操作不能用作服务工厂的参数。
+通过地址投递时，`content: SendPayload = FromPayload()` 与上例的 `Annotated` 写法等价；`FromMetadata()` 和 `MetaKey("key")` 也可用在默认值位置。注册表在登记时调用 `di.prepare(fn)` 准备参数，运输时才用当前包裹执行；不需要再给站点套一层 DI 装饰器。直接调用装饰后的原函数仍须显式传业务值，省略实参得到的是 Python 默认标记，不会解包。单独使用 DI 时，`di.prepare(fn)`（或 `@di.prepare`）得到可在冻结后执行的 `PreparedCall[T]`，不登记地址。重复、冲突或未标类型的输入来源在准备时即报 `SignatureError`；服务工厂不能读取逐包输入。
 
-运行时按注解使用严格 JSON 规则解码输入；Pydantic 只校验数据，不转换服务实例。缺键即失败，**即使目标类型是 `T | None`**；键存在且为 `null` 才按可空类型处理。缺包裹、缺键或类型不符均在相应站点体执行前抛 `StationInputError`，指出声明位置、参数和来源，不回显数据。
+静态检查若提示“不要在默认值中调用函数”，可先声明 `PAYLOAD = FromPayload()`，再写 `content: SendPayload = PAYLOAD`。标记不可变，这与直接写法等价。
+
+运行时按注解使用严格 JSON 规则解码输入；Pydantic 只校验数据，不转换服务实例。缺键即失败，**即使目标类型是 `T | None`**；键存在且为 `null` 才按可空类型处理。缺包裹、缺键或类型不符均在相应站点体执行前抛 `ParcelInputError`，指出声明位置、参数和来源，不回显数据。
 
 ## 6. 信道与执行模型
 
@@ -148,13 +173,21 @@ lane {
 
 到期信道采用公平轮转，不能让持续可到期的信道饿死其他信道。承诺是「失败或卡住不得造成其他信道的**无界**阻塞」，不是物理执行上「跨信道永不等待」。
 
-courier 可独立运行，也必须向宿主暴露单步调度、到期时间与唤醒接口。bison 用这些接口组成唯一的源 + 信道调度循环；不得各起一个扫描循环。
+独立运行时，运输服务负责等到期、选择信道，把一个 head 交给唯一 worker。选到的快照不是执行许可：worker 必须重新核对该 head 仍在原信道等待且已到期，短事务提交前不调用站点。以最后一次交接的资源为游标，在当前到期的资源之间轮转；不依赖后端遍历顺序。
 
-`post()` 在事务提交后唤醒调度器。回滚不得唤醒一个指向不存在包裹的执行。
+宿主组合调度时用 `Courier(store, registry, logger=logger, automated=False)`；`start(host_tg)` 仍启动唯一 worker，但不扫描信道。宿主先用 `wait = courier.subscribe_wakeup()` 捕获本轮通知，再用 `await courier.next_due_at()` 比较源与信道期限；选择信道时 `await courier.dispatch_one()` 至多交接一个 head，立即返回是否已交接，不等待站点完成。无工作时把 `wait()` 纳入同一调度循环的等待。必须**先订阅后查询**，否则查询与等待之间的提交可能丢失通知。worker 忙时不交接第二件；结束时重新唤醒。
+
+宿主创建并启动一个 `Courier` 实例。只负责投递的入口点可在构造时接收绑定方法 `post=courier.post`（`Callable[[Parcel], Awaitable[EnqueueOutcome]]`），随后 `await post(parcel)`；需要调度能力的组件才接收整个实例，不从全局查找运输器。
+
+`courier.post()` 在独立入队成功后通知；入队失败不通知。参与宿主事务时，宿主直接调用 `store.enqueue(..., connection=...)`，提交后才调用 `courier.wake()`，回滚不得唤醒。宿主解除暂停或推进假时钟后也可用 `wake()` 重算期限。
 
 ## 7. 站点执行与统一结算
 
-站点返回值保持 `Parcel | Iterable[Parcel] | None`；批量输出必须是有序序列，禁止以 `set` 等无序容器决定投递顺序。需要显式延期或分类错误时使用结构化结果/异常，不把业务控制流编码进 payload。
+站点的 `courier.station.Output` 是 `None`、一个包裹，或有限、有序的同步/异步包裹序列。中转站既可 `return (main, branch)`，也可在生成器中先 `yield branch`，继续处理主线，再 `yield main`。异步生成器可在两次 `yield` 之间 `await`，不可再 `return main`。每一件都在产出时取快照；禁止以 `set` 等无序容器决定投递顺序。
+
+`yield` 只声明本次投递的输出，不单独入队。假设已产出发往归档站的分支，渲染主线还未完成，此时归档站看不到分支。只有站点正常结束，所有输出才与父凭据一起结算；若主线中断或输出被拒，不能留下这次未交接的分支。结算后不同信道独立推进，不承诺跨信道的执行顺序。
+
+直接 `await courier.post(branch)` 是独立入队，不属于这次父结算；不能用它实现上述分支语义。需要显式延期或分类错误时使用结构化结果/异常，不把业务控制流编码进 payload。
 
 站点执行、网络请求、渲染与外部发送均在数据库事务外完成。执行结果只经过一个 `settle` 边界。`Settlement(parcel, produced=(), *, resource_available_at=None)` 是已经整理好的写集：`produced` 必须是按投递顺序排列的 tuple，Store 不消费站点的迭代器。只有正常交付（请求将父包裹记为 `DELIVERED`）可以产生子包裹。
 
@@ -172,6 +205,8 @@ courier 可独立运行，也必须向宿主暴露单步调度、到期时间与
 - **明确拒绝子输出**（例如未知 `(address, kind)`、同 id 不同摘要、循环或额度超限）：丢弃本批全部子输出，包括拒绝前已暂存的子行。在不含这批输出的状态上一起写父 `DEAD`、死信和 head 推进，返回 `ParcelStatus(DEAD)`，不能把前几个子包裹留在信道里。
 - **存储或系统故障**（包括选择器内部抛错，或写子行、父行、死信、信道投影失败）：丢弃整次候选状态，抛出异常，原父、子、head 和资源时间均不变。即便出错点是在写业务拒绝的死信，也不能返回 `DEAD`。
 
+站点已经返回、但 Store 没能结算时，运行服务保留本次写集，在原资源上做有界本地退避；在本进程内重试的是**结算写入**，不是站点的外部副作用，其他已到期的资源仍可执行。若连有效写集也没有（例如 worker 漏传当前包裹或服务工厂故障），报告系统错误，保留未结算的 head 待修复和恢复，不冒充投递失败。进程退出则不能依赖本地写集，按存储中的 `executing` 标记恢复。
+
 `await store.settle(...)` 返回 `ParcelStatus`，取自实际写入的父 Receipt，不回显请求的状态。若传入外部 SQL connection，它只说明本次在**宿主事务内**写了什么，不代表事务已提交。
 
 事务提交前崩溃会重入站点；提交后崩溃不重入。外部副作用与数据库提交不可能组成一个本地事务，其重复窗口见 §14。
@@ -188,7 +223,7 @@ courier 可独立运行，也必须向宿主暴露单步调度、到期时间与
 - 「每站 3 次」指总共最多调用三次：首次 + 两次重试，退避为 5s / 30s。
 - `transient` 才消耗自动重试预算；`Retry-After` 与默认退避取较晚者。jitter 不得将执行时间提前到 `Retry-After` 以下。
 - `permanent`、`routing`、`fanout_exceeded` 立即进死信。
-- 站点体执行前的输入错误按原因处理，不能把所有 `StationInputError` 一律算作包裹错误。已持久化的包裹缺少必需的 metadata 键，或其中的数据不满足声明的类型，原样重试不会改变结果：按 `permanent` 统一结算 `DEAD`、耐久死信与 head 推进，不安排自动重试。若是 worker 调用需要包裹的站点却没有传入当前包裹，则是执行器接线故障：报告系统错误，保留未结算的包裹和 head，不写包裹死信，也不消耗它的重试预算。
+- 站点体执行前的输入错误按原因处理，不能把所有 `ParcelInputError` 一律算作包裹错误。已持久化的包裹缺少必需的 metadata 键，或其中的数据不满足声明的类型，原样重试不会改变结果：按 `permanent` 统一结算 `DEAD`、耐久死信与 head 推进，不安排自动重试。若是 worker 调用需要包裹的站点却没有传入当前包裹，则是执行器接线故障：报告系统错误，保留未结算的包裹和 head，不写包裹死信，也不消耗它的重试预算。
 - `credential` 表示当前凭证不可继续使用，不盲目打满预算；进死信并等待修复后人工重投。单纯限流必须归类为带 `Retry-After` 的 `transient`。
 - 进程在站点执行中崩溃时，不伪造一次已记录失败；包裹按未结算状态重入，并接受外部副作用重复窗口。
 - Receipt 是每站尝试历史的真源；lane 只投影当前 head 的计数与错误，换 head 时不得继承上一个包裹的预算。资源可用时间不属于某个 head，必须独立保留。
@@ -231,7 +266,7 @@ pacing 分三类，不得互相覆盖：
 
 `Store` 负责入队、取 head、统一结算、状态查询、调度投影、死信与统计。协议约束的是已创建的实例，不统一后端构造签名。宿主选择具体实现，传入该实现要求的依赖，再把实例交给运输器。持久化实现基于 SQLAlchemy 2.0 async **Core**，必须接收宿主的 `AsyncEngine`；进程内实现不接收 engine。
 
-`courier.store` 定义可以在后端之间复用的存储数据：`StoredParcel` 是包裹与其冻结资源，`Lane` 是信道的调度视图，`DeadLetter` 是终止投递代的审计记录。共享数据类型不等于共享访问方式：`MemoryStore.read()`、`lane()`、`dead_letter()` 和 `set_held()` 是该实现的入口，不要求其他后端照搬。只有调用方确实需要所有后端承诺相同行为时，才把方法加入 `Store` 协议。
+`courier.store` 定义可以在后端之间复用的存储数据：`StoredParcel` 是包裹与其冻结资源，`Lane` 是信道的调度视图，`DeadLetter` 是终止投递代的审计记录。`waiting_heads()` 返回 `WaitingHead(resource, parcel_id, due_at)`：每项都是真实存在的等待包裹，`due_at=None` 表示现在可执行，未来的期限供计算下一次唤醒。worker 只向 `begin_attempt(parcel_id, *, now)` 传要执行的包裹；Store 从原行读取冻结资源，原子重核、标记 `executing` 并返回快照。陈旧、已暂停或未到期的选择返回 `None`，不得改取下一件。启动时 `recover_interrupted(side_effecting_by_route)` 一次性还原中断的执行，返回本次成功恢复的包裹 ID 以便提交后记录。映射键是 `station.Route(address, kind)`，`False` 表示明确无外部副作用；缺项不是 `False`。这三种操作由 Store 自行完成，不能交给尚未提交的宿主外部事务。共享数据类型不等于共享访问方式：`MemoryStore.read()`、`lane()`、`dead_letter()` 和 `set_held()` 是该实现的入口，不要求其他后端照搬。只有调用方确实需要所有后端承诺相同行为时，才把方法加入 `Store` 协议。
 
 courier 拥有自己的表与迁移，bison 拥有自己的表与迁移；双方共用 engine，**绝不跨 schema join**。但 bison 可以开启一个 SQLAlchemy 事务，把 connection 显式传给 Store，使以下业务写入与运输写入共享提交点：
 
@@ -244,7 +279,7 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 无数据库的 `MemoryStore` 只保存进程内状态，不能参与宿主数据库事务；传入 `connection` 时必须拒绝操作，不能在外部事务回滚后留下已入队的包裹。
 
-资源配置是 `Mapping[tuple[str, str], ResourceSelector]`，键为面单上的 `(address, kind)`。入队先按 id 与业务摘要判重；仅首次写入才按这对键**精确匹配**，用选中的 `Parcel -> str` 回调计算资源，与快照一并保存。没有按地址或 kind 的单项回退。未知组合是路由错误；已匹配的回调内部抛出 `KeyError` 不表示组合缺失，属于意外故障，不得捕获后转成路由死信。重放和冲突都不重新选资源。选择器只返回不透明标识，不返回凭证原文；资源是存储行的字段，不改变包裹的 JSON 或业务摘要。
+资源配置是 `Mapping[station.Route, station.ResourceSelector]`。`station.Route.from_waybill(waybill)` 只取面单上的地址与种类，与调度时的资源、包裹 ID 无关。入队先按 id 与业务摘要判重；仅首次写入才按这对键**精确匹配**，用选中的 `Parcel -> str` 回调计算资源，与快照一并保存。没有按地址或 kind 的单项回退。未知组合是路由错误；已匹配的回调内部抛出 `KeyError` 不表示组合缺失，属于意外故障，不得捕获后转成路由死信。重放和冲突都不重新选资源。选择器只返回不透明标识，不返回凭证原文；资源是存储行的字段，不改变包裹的 JSON 或业务摘要。
 
 存储契约只规定原子性、已提交状态的耐久性与恢复语义。WAL、`synchronous=FULL`、busy timeout 等属于 [运行规格](./0003-operations.md)的 SQLite 部署档案，不进入 `Store` Protocol。
 
@@ -269,13 +304,17 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 `resource` 必须是不透明标识。bison 在出口重新脱敏，不能把这里的 `config` 自动等同于可公开配置。
 
+`Courier(..., logger=...)` 只使用调用方提供的 Loguru logger，保留其绑定上下文。运输事件另带 `component=courier` 和事件名：就绪/停止、中断恢复、入队及执行开始、结算和故障。`delivery_settled.status` 来自 Store 的实际返回值，不把已拒绝的输出记成成功，不把写入故障记成死信。日志的过滤、输出和生命周期归调用方；日志失败不触发业务重试，也不取代存储事实。
+
+排查一次已派发的投递时，`selection_not_started`（DEBUG）表示 Store 复核后未开始执行，不推断是暂停、换了 head 还是尚未到期。`settlement_retry_started`（DEBUG）表示 worker 正在重试已有写集，不是再次调用站点，也不代表结算已经成功。
+
 `parcel_status(ids)` 只投影 `receipt.state.status` 的五态标签，不展开运输阶段或失败详情。它提供批量状态对账，供 bison GC 使用，避免跨 schema join。运输事件可用于指标和日志，但 GC 的正确性不得依赖事件零丢失；周期状态对账才是兜底。
 
 ## 13. 启动与关闭
 
-统一的公开启动入口是 `await runtime.start(host_tg)`；`host_tg` 是宿主已进入的 `anyio.abc.TaskGroup`。内部通过 `await host_tg.start(self._run)` 启动运输服务。只有注册校验成功并冻结、**中断恢复事务**已提交、调度与唯一 worker 已就绪，`_run` 才调用 `task_status.started()`；就绪前失败，`start` 向调用方抛出异常，不留下后台 worker。
+统一的公开启动入口是 `await courier.start(host_tg)`；`host_tg` 是宿主已进入的 `anyio.abc.TaskGroup`。内部通过 `await host_tg.start(self._run)` 启动运输服务。只有注册校验成功并冻结、**中断恢复事务**已提交、调度与唯一 worker 已就绪，`_run` 才调用 `task_status.started()`；就绪前失败，`start` 向调用方抛出异常，不留下后台 worker。
 
-服务在自己的子任务组中管理长驻工作。单次投递在 worker 的调用作用域内 `await`，必须并行的短工作在该次调用内创建子组并等待退出，不挂到宿主根组。取消一件包裹只影响该次执行及其子工作。宿主取消根组则覆盖整个服务。
+服务在自己的子任务组中管理长驻工作。单次投递在 worker 的调用作用域内 `await`，必须并行的短工作在该次调用内创建子组并等待退出，不挂到宿主根组。站点等待的子调用自行取消，不等于宿主取消服务；单件超时或中断在等待所属工作退出后才释放 worker。有副作用的站点此时保留 `outcome_unknown`。宿主取消根组则覆盖整个服务，留下未结算的执行标记，不伪造本次失败。投递超时是开始取消的期限，不是强制抢占线程：同步 I/O 必须有底层超时，异步站点、输出迭代和清理也必须能在有限时间内退出。
 
 恢复事务必须处理所有遗留 `state.phase=executing` 的包裹：
 
@@ -292,7 +331,7 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 3. 给在途站点有限排干时间；超时则 cancel-and-await。
 4. 等 worker 真正退出后才返回，由 bison 继续关闭组件资源和 engine。
 
-`await runtime.close()` 只停止并等待运输服务自己的任务，不能取消或退出 `host_tg`；正常关闭后宿主仍能用该组启动其他任务。重复关闭幂等。未结算包裹留在表中，重启继续；不能留下 detached 站点任务。
+`await courier.close()` 只停止并等待运输服务自己的任务，不能取消或退出 `host_tg`；正常关闭后宿主仍能用该组启动其他任务。重复关闭幂等。未结算包裹留在表中，重启继续；不能留下 detached 站点任务。
 
 ## 14. 交付边界
 

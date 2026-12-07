@@ -1,4 +1,4 @@
-"""Explicit sources of station arguments from one delivery."""
+"""Explicit sources of callable arguments from one delivery."""
 
 import json
 from collections.abc import Callable
@@ -32,7 +32,7 @@ def is_selector(value: object) -> TypeIs[Selector]:
 
 
 # Python cannot type a default as both a declaration marker and the argument it supplies.
-# Only these factories erase the marker type; the station parameter keeps its annotation.
+# Only these factories erase the marker type; the parameter keeps its annotation.
 def FromPayload() -> Any:
     """Read the current parcel's payload."""
     return _Field.PAYLOAD
@@ -48,8 +48,12 @@ def MetaKey(key: str) -> Any:
     return _Key(key)
 
 
-class StationInputError(ValueError):
-    """This delivery cannot supply a declared station input."""
+class ParcelInputError(ValueError):
+    """This delivery cannot supply a declared parcel input."""
+
+
+class MissingCurrentParcelError(ParcelInputError):
+    """The caller didn't supply a delivery; this is not a defect in any stored parcel."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +78,7 @@ def compile_input(selector: Selector, annotation: object, location: str) -> Parc
         match selector:
             case _Key(name):
                 if name not in parcel.metadata:
-                    raise StationInputError(f"{location}: missing {label}")
+                    raise ParcelInputError(f"{location}: missing {label}")
                 value = parcel.metadata[name]
             case _Field.PAYLOAD:
                 value = parcel.payload
@@ -89,6 +93,6 @@ def compile_input(selector: Selector, annotation: object, location: str) -> Parc
         except ValueError, TypeError:
             pass
         # Do not chain a validation exception containing the payload or metadata.
-        raise StationInputError(f"{location}: invalid {label}")
+        raise ParcelInputError(f"{location}: invalid {label}")
 
     return ParcelInput(label, read)

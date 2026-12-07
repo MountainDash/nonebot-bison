@@ -3,12 +3,14 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from types import MappingProxyType
 from typing import override
 
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+import courier.station as station
+
 from ..parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, Parcel, Receipt
-from ..station import ResourceSelector
 from ..store import (
     DeadLetter,
     EnqueueOutcome,
@@ -19,6 +21,7 @@ from ..store import (
     Store,
     StoredParcel,
     StoreError,
+    WaitingHead,
 )
 
 __all__ = ["MemoryStore"]
@@ -98,18 +101,21 @@ def _resource_key(value: object) -> str:
 class MemoryStore(Store[Parcel]):
     """Each (address, kind) selects an opaque resource identity, never credential material."""
 
-    def __init__(self, resources: Mapping[tuple[str, str], ResourceSelector]) -> None:
-        self._resources: dict[tuple[str, str], ResourceSelector] = dict(resources)
+    def __init__(self, resources: Mapping[station.Route, station.ResourceSelector]) -> None:
+        # A registry supplies a live read-only view as stations are added; ordinary caller maps are snapshots.
+        self._resources: Mapping[station.Route, station.ResourceSelector] = (
+            resources if isinstance(resources, MappingProxyType) else dict(resources)
+        )
         self._state: _State = _State()
 
-    def _select_for_new(self, state: _State, parcel: Parcel) -> ResourceSelector | None:
+    def _select_for_new(self, state: _State, parcel: Parcel) -> station.ResourceSelector | None:
         if (existing := state.rows.get(parcel.id)) is not None:
             stored_hash = existing.parcel.waybill.content_hash
             if stored_hash != parcel.waybill.content_hash:
                 raise ParcelConflictError(parcel.id, stored_hash, parcel.waybill.content_hash)
             return None
 
-        select = self._resources.get((parcel.waybill.address, parcel.waybill.kind))
+        select = self._resources.get(station.Route.from_waybill(parcel.waybill))
         if select is None:
             raise _UnknownRoute("unregistered address and kind")
         return select
@@ -125,6 +131,70 @@ class MemoryStore(Store[Parcel]):
         draft.write_row(StoredParcel(snapshot, _resource_key(select(parcel))))
         self._state = draft
         return EnqueueOutcome.ENQUEUED
+
+    @override
+    async def waiting_heads(self) -> tuple[WaitingHead, ...]:
+        return tuple(
+            WaitingHead(lane.resource, lane.head, lane.next_attempt_at)
+            for lane in self._state.lanes.values()
+            if lane.head is not None
+            and isinstance(state := self._state.rows[lane.head].parcel.receipt.state, Delivering)
+            and state.phase == "waiting"
+        )
+
+    @override
+    async def begin_attempt(self, parcel_id: str, *, now: datetime) -> Parcel | None:
+        if now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        row = self._state.rows.get(parcel_id)
+        if row is None:
+            return None
+        lane = self._state.lanes[row.resource]
+        if lane.head != parcel_id or (lane.next_attempt_at is not None and lane.next_attempt_at > now):
+            return None
+        parcel = row.parcel
+        receipt = parcel.receipt
+        state = receipt.state
+        if not isinstance(state, Delivering) or state.phase != "waiting":
+            return None
+        route = receipt.route
+        if not route or route[-1] != parcel.waybill.address:
+            route = (*route, parcel.waybill.address)
+        executing = receipt.model_copy(
+            update={"route": route, "state": state.model_copy(update={"phase": "executing"})}
+        )
+        marked = parcel.model_copy(update={"receipt": executing})
+        draft = self._state.fork()
+        draft.write_row(StoredParcel(marked, row.resource))
+        result = marked.model_copy(deep=True)
+        self._state = draft
+        return result
+
+    @override
+    async def recover_interrupted(self, side_effecting_by_route: Mapping[station.Route, bool]) -> tuple[str, ...]:
+        draft = self._state.fork()
+        interrupted: list[str] = []
+        for row in self._state.rows.values():
+            parcel = row.parcel
+            receipt = parcel.receipt
+            state = receipt.state
+            if not isinstance(state, Delivering) or state.phase != "executing":
+                continue
+            route = station.Route.from_waybill(parcel.waybill)
+            effectful = side_effecting_by_route.get(route)
+            if effectful is None:
+                raise StoreError(f"cannot recover interrupted parcel {parcel.id!r}: unknown route {route!r}")
+            recovered = receipt.model_copy(
+                update={
+                    "state": state.model_copy(update={"phase": "waiting"}),
+                    "outcome_unknown": receipt.outcome_unknown or effectful,
+                }
+            )
+            draft.write_row(StoredParcel(parcel.model_copy(update={"receipt": recovered}), row.resource))
+            interrupted.append(parcel.id)
+        restored_ids = tuple(interrupted)
+        self._state = draft
+        return restored_ids
 
     def _stage_outputs(self, draft: _State, produced: tuple[Parcel, ...]) -> Failure | None:
         for position, child in enumerate(produced, 1):

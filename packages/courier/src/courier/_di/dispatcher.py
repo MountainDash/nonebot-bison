@@ -18,7 +18,7 @@ from .errors import (
     ResolutionError,
     SignatureError,
 )
-from .inputs import ParcelInput, StationInputError
+from .inputs import MissingCurrentParcelError, ParcelInput, ParcelInputError
 from .model import (
     BindingPlan,
     DependencyKey,
@@ -36,7 +36,7 @@ from .validation import StrictGraphValidationBackend, ValidationBackend
 @dataclass(frozen=True, slots=True)
 class _Compiled:
     snapshot: RegistrySnapshot
-    stations: tuple[BindingPlan, ...]
+    calls: tuple[BindingPlan, ...]
 
 
 async def _invoke(target: Factory, kwargs: dict[str, object]) -> object:
@@ -55,7 +55,7 @@ async def _invoke(target: Factory, kwargs: dict[str, object]) -> object:
             value = await to_thread.run_sync(functools.partial(target, **kwargs), abandon_on_cancel=False)
             outcome.set_result(await value if inspect.isawaitable(value) else value)
         except BaseException as error:
-            # A station's exceptions must not become task group ExceptionGroups.
+            # A callable's exceptions must not become task group ExceptionGroups.
             outcome.set_exception(error)
 
     async with create_task_group() as tasks:
@@ -70,8 +70,8 @@ def _chain(key: DependencyKey, error: Exception) -> tuple[DependencyKey, ...]:
 
 @final
 @dataclass(frozen=True, slots=True)
-class PreparedStation[T]:
-    """A station and its declared local needs. Execution requires a successful freeze."""
+class PreparedCall[T]:
+    """A callable and its declared local needs. Execution requires a successful freeze."""
 
     owner: str
     needs: tuple[DependencyKey, ...]
@@ -83,13 +83,13 @@ class PreparedStation[T]:
         return self._get_plan()
 
     async def __call__(self, parcel: Parcel | None = None, *, overrides: Mapping[str, object] | None = None) -> T:
-        # Override values depend on the individual parameter names; T comes from prepare_station.
+        # Override values depend on the individual parameter names; T comes from prepare.
         return cast("T", await self._execute(parcel, overrides))
 
 
 @final
 class DependencyDispatcher:
-    """Register providers and prepare stations, then freeze before executing either."""
+    """Register providers and prepare calls, then freeze before executing either."""
 
     def __init__(
         self,
@@ -100,7 +100,7 @@ class DependencyDispatcher:
         self._binding_backends = (ExactKeyBindingBackend(),) if binding_backends is None else tuple(binding_backends)
         self._validation_backend = StrictGraphValidationBackend() if validation_backend is None else validation_backend
         self._providers: dict[DependencyKey, ExactProviderSpec] = {}
-        self._stations: list[BindingPlan] = []
+        self._calls: list[BindingPlan] = []
         self._compiled: _Compiled | None = None
         self._frozen_specs: dict[DependencyKey, ExactProviderSpec] | None = None
         self._values: dict[DependencyKey, object] = {}
@@ -148,34 +148,26 @@ class DependencyDispatcher:
 
         return decorate if factory is None else decorate(factory)
 
-    @overload
-    def prepare_station[T](self, target: Callable[..., Awaitable[T]]) -> PreparedStation[T]: ...
-
-    @overload
-    def prepare_station[T](self, target: Callable[..., T]) -> PreparedStation[T]: ...
-
-    def prepare_station(self, target: Factory) -> PreparedStation[Any]:
-        # The overloads carry the station's awaited result type.
+    def prepare[T](self, target: Callable[..., Awaitable[T] | T]) -> PreparedCall[T]:
+        """Prepare argument injection for a callable without invoking it."""
         self._ensure_mutable()
         plan = compile_plan(target)
-        index = len(self._stations)
-        self._stations.append(plan)
+        index = len(self._calls)
+        self._calls.append(plan)
         self._compiled = None
         needs = tuple(dict.fromkeys(key for item in (plan, *plan.dependencies) for key in item.needs))
-        return PreparedStation(
-            plan.owner, needs, lambda: self._plans().stations[index], functools.partial(self._call, index)
-        )
+        return PreparedCall(plan.owner, needs, lambda: self._plans().calls[index], functools.partial(self._call, index))
 
     def _plans(self) -> _Compiled:
         if self._compiled is None:
             snapshot = bind_providers(RegistrySnapshot(tuple(self._providers.values())), self._binding_backends)
-            stations = tuple(bind_plan(plan, snapshot, self._binding_backends) for plan in self._stations)
-            self._compiled = _Compiled(snapshot, stations)
+            calls = tuple(bind_plan(plan, snapshot, self._binding_backends) for plan in self._calls)
+            self._compiled = _Compiled(snapshot, calls)
         return self._compiled
 
     def validate(self) -> ValidationReport:
         compiled = self._plans()
-        return self._validation_backend.validate(compiled.snapshot, compiled.stations)
+        return self._validation_backend.validate(compiled.snapshot, compiled.calls)
 
     def freeze(self) -> ValidationReport:
         self._ensure_mutable()
@@ -187,8 +179,8 @@ class DependencyDispatcher:
 
     async def _call(self, index: int, parcel: Parcel | None, overrides: Mapping[str, object] | None) -> object:
         if self._frozen_specs is None:
-            raise DispatcherNotFrozenError("freeze the dispatcher before executing a station")
-        plan = self._plans().stations[index]
+            raise DispatcherNotFrozenError("freeze the dispatcher before executing a prepared call")
+        plan = self._plans().calls[index]
         explicit = {} if overrides is None else dict(overrides)
         known = {
             param.name
@@ -222,15 +214,15 @@ class DependencyDispatcher:
                 match source:
                     case ParcelInput():
                         if parcel is None:
-                            raise StationInputError(
+                            raise MissingCurrentParcelError(
                                 f"{plan.owner} parameter {param.name!r}: no current Parcel for {source.label}"
                             )
                         value = source.read(parcel)
                     case Depends():
                         try:
                             value = await derive(source)
-                        except StationInputError as error:
-                            raise StationInputError(f"{plan.owner} parameter {param.name!r} -> {error}") from error
+                        except ParcelInputError as error:
+                            raise type(error)(f"{plan.owner} parameter {param.name!r} -> {error}") from error
                         except Exception as error:
                             raise ResolutionError(
                                 "dependency resolution failed",

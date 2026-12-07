@@ -13,6 +13,8 @@ from typing import Protocol, Self, final
 
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+import courier.station as station
+
 from .parcel import Failure, Parcel, ReceiptStatus, Waybill
 
 __all__ = [
@@ -26,6 +28,7 @@ __all__ = [
     "Store",
     "StoreError",
     "StoredParcel",
+    "WaitingHead",
 ]
 
 
@@ -76,6 +79,15 @@ class Lane:
     next_attempt_at: datetime | None = None
     attempt_count: int = 0
     last_failure: Failure | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WaitingHead:
+    """A waiting parcel at the front of its lane. None means neither parcel nor resource delays it."""
+
+    resource: str
+    parcel_id: str
+    due_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +153,26 @@ class Store[ParcelT](Protocol):
         Same id with same content_hash returns ``ALREADY_EXISTS`` without altering stored
         lineage; same id with a different content_hash must raise ``ParcelConflictError``
         (do not swallow conflicts with ``ON CONFLICT DO NOTHING``).
+        """
+        ...
+
+    async def waiting_heads(self) -> tuple[WaitingHead, ...]:
+        """List only waiting heads, including those not yet due. Use the later of the parcel and resource deadlines."""
+        ...
+
+    async def begin_attempt(self, parcel_id: str, *, now: datetime) -> ParcelT | None:
+        """Mark this parcel executing if it is still the due, waiting head of its frozen resource.
+
+        Recheck at the supplied timezone-aware time. A stale or not-yet-due selection returns None, never
+        another parcel. Commit the marker and route before returning a detached parcel; marking consumes no retry.
+        """
+        ...
+
+    async def recover_interrupted(self, side_effecting_by_route: Mapping[station.Route, bool]) -> tuple[str, ...]:
+        """Restore all executing parcels to waiting atomically; return only the IDs restored by this commit.
+
+        Mark outcomes unknown for side-effecting routes without clearing earlier unknown outcomes.
+        An undeclared route aborts recovery: it is not equivalent to a known, side-effect-free route.
         """
         ...
 

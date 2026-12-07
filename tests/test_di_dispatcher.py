@@ -54,7 +54,7 @@ async def test_forward_registration_and_freeze_aggregate_without_invoking_factor
 
     dispatcher.register(Box, box_factory)
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def station(box: Box, label: str = "not a binding") -> tuple[Box, str]:
         return box, label
 
@@ -100,7 +100,7 @@ def test_service_and_depends_cycles_are_reported_together() -> None:
 
     dispatcher.register(Box, Box)
     dispatcher.register(Token, make_token)
-    _ = dispatcher.prepare_station(depends_cycle)
+    _ = dispatcher.prepare(depends_cycle)
     with pytest.raises(DependencyValidationError) as caught:
         _ = dispatcher.freeze()
     assert {issue.code for issue in caught.value.report.issues} == {"provider_cycle", "depends_cycle"}
@@ -122,7 +122,7 @@ async def test_alias_backend_uses_selected_key_and_canonical_factory_plan() -> N
     dispatcher.register(Annotated[Token, "actual"], actual_token)
     dispatcher.register(str, lambda: "seed")
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def station(box: Box, alias: Token) -> tuple[Box, Token]:
         return box, alias
 
@@ -148,7 +148,7 @@ async def test_resolution_error_carries_local_and_actual_service_key_chain(capsy
     def label(box: Box) -> int:
         raise AssertionError(box)
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def station(size: Annotated[int, Depends(label)]) -> int:
         return size
 
@@ -181,7 +181,7 @@ def test_ambiguous_backend_choices_fail_at_freeze() -> None:
     dispatcher = DependencyDispatcher(binding_backends=(AllProviders(),))
     dispatcher.register(Token, Token)
     dispatcher.register(Annotated[Token, "other"], Token)
-    _ = dispatcher.prepare_station(Box)
+    _ = dispatcher.prepare(Box)
     with pytest.raises(DependencyValidationError) as caught:
         _ = dispatcher.freeze()
     (issue,) = caught.value.report.issues
@@ -203,7 +203,7 @@ async def test_foreign_callable_metadata_is_not_a_provider_or_depends_marker() -
     dispatcher = DependencyDispatcher()
     dispatcher.register(str, lambda: "plain")
     dispatcher.register(Annotated[str, "tenant"], lambda: "tenant")
-    prepared = dispatcher.prepare_station(station)
+    prepared = dispatcher.prepare(station)
     assert not dispatcher.validate().is_ok
     dispatcher.register(Annotated[str, foreign], lambda: "selected")
     _ = dispatcher.freeze()
@@ -221,7 +221,7 @@ async def test_overrides_apply_only_to_station_and_local_depends(singleton: bool
     def helper(token: Token) -> Token:
         return token
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def station(value: Annotated[Token, Depends(helper)], box: Box) -> tuple[Token, Box]:
         return value, box
 
@@ -256,7 +256,7 @@ async def test_cached_helpers_share_by_identity_only_on_opted_in_edges_per_call(
     def nested(value: Annotated[Token, Depends(first, cache=True)]) -> Token:
         return value
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def station(
         a: Annotated[Token, Depends(first, cache=True)],
         b: Annotated[Token, Depends(first)],
@@ -286,7 +286,7 @@ async def test_singleton_single_flight_failure_retry_and_none_result() -> None:
 
     dispatcher.register(Token, factory)
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def station(value: Token) -> Token:
         return value
 
@@ -393,7 +393,7 @@ async def test_async_runs_on_loop_and_sync_awaitable_and_class_run_offloop() -> 
 
     dispatcher.register(Token, partial(AsyncFactory()))
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def station(box: Annotated[Box, Depends(helper)]) -> Box:
         assert threading.get_ident() != loop_thread
         return box
@@ -409,11 +409,11 @@ async def test_station_business_exception_and_cancellation_propagate_unchanged(
     failure = ValueError("business failure")
     cancelled = asyncio.CancelledError("cancelled")
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     def broken() -> None:
         raise failure
 
-    @dispatcher.prepare_station
+    @dispatcher.prepare
     async def interrupted() -> None:
         raise cancelled
 
@@ -438,7 +438,7 @@ async def test_backends_are_used_before_execution_and_frozen_afterwards() -> Non
 
     dispatcher = DependencyDispatcher(binding_backends=())
     dispatcher.register(Token, Token)
-    prepared = dispatcher.prepare_station(Box)
+    prepared = dispatcher.prepare(Box)
     assert not dispatcher.validate().is_ok
     validator = Validator()
     dispatcher.set_binding_backends((ExactKeyBindingBackend(),))
@@ -453,7 +453,7 @@ async def test_backends_are_used_before_execution_and_frozen_afterwards() -> Non
     with pytest.raises(DispatcherFrozenError):
         dispatcher.register(str, str)
     with pytest.raises(DispatcherFrozenError):
-        _ = dispatcher.prepare_station(Box)
+        _ = dispatcher.prepare(Box)
     with pytest.raises(DispatcherFrozenError):
         _ = dispatcher.freeze()
 

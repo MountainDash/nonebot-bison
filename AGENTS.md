@@ -19,12 +19,12 @@
 ## 硬约束（不可违反）
 
 1. **`courier` 不 import nonebot。** 有测试守着（`import courier` 之后 `sys.modules` 里不能有 `nonebot`）。见 [ADR 0001](docs/adr/0001-courier-has-no-nonebot-dependency.md)。
-2. **依赖白名单：`anyio`、`sqlalchemy`(Core)、`pydantic`。** 加任何其他运行时依赖都要先改规格与 ADR，不能顺手装。
+2. **依赖白名单：`anyio`、`sqlalchemy`(Core)、`pydantic`、`loguru`。** 加任何其他运行时依赖都要先改规格与 ADR，不能顺手装。
 3. **`Parcel` / `Receipt` 的全部字段必须能 `json` 往返。** 事件、锁、连接、任何运行时对象都不许进包裹。
 4. **不做以吞吐为理由的优化。** 规模基线是 10 源 / 200 订阅 / 50 目的地 / <500 条每天（见 specs/README 的约束基线）。
 5. **不跨 schema join。** courier 的表归 courier，bison 的表归 bison，共用 engine 但互不查询。
 6. **迁移：绝不删旧表、绝不伪造历史、绝不伪造去重游标。**
-7. **站点注册只能在 `runtime.start(host_tg)` 之前。** 启动开始后调用 `register()` 必须抛错，不得静默生效。
+7. **站点注册只能在 `courier.start(host_tg)` 之前。** 启动开始后调用 `register()` 必须抛错，不得静默生效。
 8. **测试与实现在同一个 PR 里。** 不允许「先实现后补测」，也不允许「最后来个测试 PR 收口」（唯一例外是里程碑验收 PR，见 PLAN）。
 9. **决策变了就在同一个 PR 里改 ADR / GLOSSARY。** 落后的 ADR 比没有 ADR 更糟。
 10. **代码必须过三道门：`ruff check`、`ruff format --check`、`basedpyright`（0 error 0 warning）。** 不许用「关了这条规则」代替修代码；要关某条规则，得在 `pyproject.toml` 里写明理由。
@@ -53,12 +53,16 @@ PR 描述里必须有这五行：
 
 1. **词汇边界**：参数本身就是开放词汇（如 DI 键：类型 / Annotated 别名 / DependencyKey），`object` 是诚实上限；
 2. **展示出口**：inspect、日志与网页投影，消费方是人不是类型系统；
-3. **内部管道**：类型已在别的公开签名恢复（如 `resolve[T]`、`PreparedStation[T]`），不外泄；
+3. **内部管道**：类型已在别的公开签名恢复（如 `resolve[T]`、`PreparedCall[T]`），不外泄；
 4. **已知限制**：类型系统当前表达不了（如 overrides 值按参数名对应），必须注释说明。
 
 **已知限制止步于边界**：不得沿参数传播进还能陈述不变量的下游类型。在相关性丢失的边界上用可执行检查拦下（窄而响，不变量被磨掉时当场报错）；放宽下游类型（宽而哑）或 cast（窄而哑）都是静默降级，不许。
 
 配套规则：overload 的实现签名允许 `Any`，但必须注释「类型由 overload 承载」；关闭 basedpyright 规则一律先在 `pyproject.toml` 写明理由（同硬约束 10）。
+
+## 工作方式：命名
+
+给类型命名时先问：**去掉前缀是在删重复，还是在删含义？** 模块名已给足上下文时用短名，如 `station.Output`、`station.Route`。跨模块签名可用 `Mapping[station.Route, bool]`，由模块限定说明这是站点路由；`receipt.route` 表示投递凭据的途经链。调用方遇到同名类型时可用 `as` 区分。异常名应在单独出现在 traceback 或日志里时也能说明问题，如 `InvalidStationOutput`。
 
 ## 工作方式：注释与 docstring
 

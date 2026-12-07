@@ -49,6 +49,7 @@
 | 0006 | 配置由组件声明 schema，配置系统不单独成包 | [ADR](../adr/0006-config-declared-by-components.md) |
 | 0007 | 渲染产物与传输无关，渲染计划包含能力变体与可见降级 | [ADR](../adr/0007-rendered-content-is-transport-neutral.md) |
 | 0008 | 带显式例外的 at-least-once：无未报告损失，不承诺绝对零重复 | [ADR](../adr/0008-at-least-once-with-explicit-losses.md) |
+| 0009 | Courier 使用调用方传入的 Loguru logger，不配置输出 | [ADR](../adr/0009-courier-logger-is-injected.md) |
 
 其余只活在这场对话里的决定，全部写进了三份规格：
 

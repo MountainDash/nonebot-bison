@@ -1,0 +1,245 @@
+"""Host-owned service lifetime; one worker executes the deliveries chosen by a scheduler."""
+
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from math import isfinite
+from typing import final
+
+import anyio
+from anyio.abc import TaskGroup, TaskStatus
+from anyio.lowlevel import checkpoint_if_cancelled
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+
+import courier.station as station
+
+from .di import MissingCurrentParcelError, ParcelInputError
+from .parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel
+from .store import EnqueueOutcome, Settlement, Store, WaitingHead
+
+__all__ = ["Courier"]
+
+_SYSTEM_BACKOFF = 1.0
+_RETRY_DELAYS = (timedelta(seconds=5), timedelta(seconds=30))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+@final
+class Courier:
+    """Set automated=False to let the host drive dispatch_one instead of running a second scheduler."""
+
+    def __init__(
+        self,
+        store: Store[Parcel],
+        registry: station.Registry,
+        *,
+        now: Callable[[], datetime] = _utcnow,
+        delivery_timeout: float = 30,
+        automated: bool = True,
+    ) -> None:
+        if not isfinite(delivery_timeout) or delivery_timeout <= 0:
+            raise ValueError("delivery_timeout must be finite and positive")
+        self._store = store
+        self._registry = registry
+        self._clock = now
+        self._timeout = delivery_timeout
+        self._automated = automated
+        self._started = False
+        self._assignments: MemoryObjectSendStream[WaitingHead] | None = None
+        self._busy = False
+        self._last_resource: str | None = None
+        self._changed = anyio.Event()
+        self._backoff: dict[str, datetime] = {}
+        self._unsettled: dict[str, Settlement[Parcel]] = {}
+
+    def _now(self) -> datetime:
+        value = self._clock()
+        if value.utcoffset() is None:
+            raise ValueError("the clock must return timezone-aware datetimes")
+        return value
+
+    async def start(self, host_tg: TaskGroup) -> None:
+        if self._started:
+            raise RuntimeError("Courier already started")
+        self._started = True
+        side_effecting_by_route = self._registry.freeze()
+        _ = self._now()
+        await host_tg.start(self._run, side_effecting_by_route)
+
+    async def _run(
+        self, side_effecting_by_route: Mapping[station.Route, bool], *, task_status: TaskStatus[None]
+    ) -> None:
+        _ = await self._store.recover_interrupted(side_effecting_by_route)
+        await self._serve(task_status)
+
+    async def _serve(self, task_status: TaskStatus[None]) -> None:
+        send, receive = anyio.create_memory_object_stream[WaitingHead](1)
+        async with send, receive, anyio.create_task_group() as service:
+            await service.start(self._worker, receive)
+            try:
+                # This task drives the standalone scheduler; only its worker child runs stations.
+                while True:
+                    wait = self.subscribe_wakeup()
+                    try:
+                        heads = await self._heads() if self._automated and not self._busy else []
+                    except Exception:
+                        if self._assignments is None:  # The initial scheduling read is part of readiness.
+                            raise
+                        await anyio.sleep(_SYSTEM_BACKOFF)
+                        continue
+                    if self._assignments is None:
+                        self._assignments = send
+                        task_status.started()
+                    if not self._automated:
+                        await anyio.sleep_forever()
+                    _ = self._offer(send, heads)
+                    deadline = None if self._busy else self._earliest(heads)
+                    delay = None if deadline is None else max(0.0, (deadline - self._now()).total_seconds())
+                    with anyio.move_on_after(delay):
+                        await wait()
+            finally:
+                self._assignments = None
+                self.wake()
+
+    def subscribe_wakeup(self) -> Callable[[], Awaitable[None]]:
+        """Capture this wait function before querying deadlines; a concurrent commit wakes that generation."""
+        return self._changed.wait
+
+    def wake(self) -> None:
+        """Signal a committed state change (or a clock advance); multiple notifications may coalesce."""
+        previous, self._changed = self._changed, anyio.Event()
+        previous.set()
+
+    async def post(self, parcel: Parcel) -> EnqueueOutcome:
+        """Pass this bound method to producers; a relay returns its children for atomic settlement instead."""
+        if self._assignments is None:
+            raise RuntimeError("Courier is not ready")
+        outcome = await self._store.enqueue(parcel)
+        self.wake()
+        return outcome
+
+    async def _heads(self) -> list[WaitingHead]:
+        heads: list[WaitingHead] = []
+        for head in await self._store.waiting_heads():
+            retry_at = self._backoff.get(head.resource)
+            if retry_at is not None and (head.due_at is None or retry_at > head.due_at):
+                head = replace(head, due_at=retry_at)
+            heads.append(head)
+        heads.extend(
+            WaitingHead(resource=resource, parcel_id=pending.parcel.id, due_at=self._backoff[resource])
+            for resource, pending in self._unsettled.items()
+        )
+        return heads
+
+    def _earliest(self, heads: list[WaitingHead]) -> datetime | None:
+        now = self._now()
+        return min((max(head.due_at or now, now) for head in heads), default=None)
+
+    async def next_due_at(self) -> datetime | None:
+        """The earliest eligible head, or no work while the worker is occupied."""
+        if self._assignments is None or self._busy:
+            return None
+        return self._earliest(await self._heads())
+
+    async def dispatch_one(self) -> bool:
+        """Offer at most one due head to the worker without waiting for its station."""
+        send = self._assignments
+        if send is None:
+            raise RuntimeError("Courier is not ready")
+        if self._busy:
+            return False
+        return self._offer(send, await self._heads())
+
+    def _offer(self, send: MemoryObjectSendStream[WaitingHead], heads: list[WaitingHead]) -> bool:
+        if self._busy or self._assignments is not send:
+            return False
+        now = self._now()
+        due = [head for head in heads if head.due_at is None or head.due_at <= now]
+        if not due:
+            return False
+        # Stable resource order with a moving cursor, independent of backend enumeration order.
+        last = self._last_resource
+        selected = min(due, key=lambda head: (last is not None and head.resource <= last, head.resource))
+        send.send_nowait(selected)
+        self._last_resource, self._busy = selected.resource, True
+        return True
+
+    async def _worker(self, receive: MemoryObjectReceiveStream[WaitingHead], *, task_status: TaskStatus[None]) -> None:
+        task_status.started()
+        async for head in receive:
+            resource = head.resource
+            try:
+                pending = self._unsettled.get(resource)
+                if pending is None:
+                    parcel = await self._store.begin_attempt(head.parcel_id, now=self._now())
+                    if parcel is None:
+                        continue
+                    pending = await self._execute(parcel)
+                try:
+                    _ = await self._store.settle(pending)
+                except Exception:
+                    self._unsettled[resource] = pending
+                    raise
+                _ = self._unsettled.pop(resource, None)
+                _ = self._backoff.pop(resource, None)
+            except Exception:
+                # An uncommitted execution remains in the store. Never settle it as a business failure.
+                self._backoff[resource] = self._now() + timedelta(seconds=_SYSTEM_BACKOFF)
+            finally:
+                self._busy = False
+                self.wake()
+
+    async def _execute(self, parcel: Parcel) -> Settlement[Parcel]:
+        address = parcel.waybill.address
+        receipt = parcel.receipt
+        target = self._registry.lookup(station.Route.from_waybill(parcel.waybill))
+        produced: tuple[Parcel, ...] = ()
+        failure: Failure | None = None
+        uncertain = False
+        available = None
+        if target is None:
+            failure = Failure(kind=ErrorKind.ROUTING, message="unregistered station route")
+        else:
+            try:
+                with anyio.move_on_after(self._timeout) as scope:
+                    # Give the station its own parcel. Its mutable JSON is not the worker's audit record.
+                    produced = await target.invoke(parcel.model_copy(deep=True))
+                if scope.cancel_called or anyio.current_time() >= scope.deadline:
+                    raise TimeoutError
+            except anyio.get_cancelled_exc_class():
+                # A station may await a cancelled child without the host having cancelled this worker.
+                await checkpoint_if_cancelled()
+                uncertain = target.side_effecting
+                failure = Failure(kind=ErrorKind.TRANSIENT, message="station call interrupted")
+            except MissingCurrentParcelError:
+                raise
+            except ParcelInputError, station.InvalidStationOutput:
+                failure = Failure(kind=ErrorKind.PERMANENT, message="invalid station input or output")
+            except (TimeoutError, ConnectionError) as error:
+                uncertain = target.side_effecting
+                failure = Failure(kind=ErrorKind.TRANSIENT, message=type(error).__name__)
+            if target.min_interval:
+                available = self._now() + target.min_interval
+
+        attempts = {**receipt.attempts, address: receipt.attempts.get(address, 0) + 1}
+        state: Delivered | Delivering | Dead = Delivered()
+        if failure is not None:
+            produced = ()
+            n = attempts[address]
+            state = (
+                Delivering(next_attempt_at=self._now() + _RETRY_DELAYS[n - 1])
+                if failure.kind is ErrorKind.TRANSIENT and n <= len(_RETRY_DELAYS)
+                else Dead()
+            )
+        updated = receipt.model_copy(
+            update={
+                "state": state,
+                "attempts": attempts,
+                "last_failure": failure or receipt.last_failure,
+                "outcome_unknown": receipt.outcome_unknown or uncertain,
+            }
+        )
+        return Settlement(parcel.model_copy(update={"receipt": updated}), produced, resource_available_at=available)

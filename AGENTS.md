@@ -24,7 +24,7 @@
 4. **不做以吞吐为理由的优化。** 规模基线是 10 源 / 200 订阅 / 50 目的地 / <500 条每天（见 specs/README 的约束基线）。
 5. **不跨 schema join。** courier 的表归 courier，bison 的表归 bison，共用 engine 但互不查询。
 6. **迁移：绝不删旧表、绝不伪造历史、绝不伪造去重游标。**
-7. **站点注册只能在 `runtime.start(host_tg)` 之前。** 启动开始后调用 `register()` 必须抛错，不得静默生效。
+7. **站点注册只能在 `courier.start(host_tg)` 之前。** 启动开始后调用 `register()` 必须抛错，不得静默生效。
 8. **测试与实现在同一个 PR 里。** 不允许「先实现后补测」，也不允许「最后来个测试 PR 收口」（唯一例外是里程碑验收 PR，见 PLAN）。
 9. **决策变了就在同一个 PR 里改 ADR / GLOSSARY。** 落后的 ADR 比没有 ADR 更糟。
 10. **代码必须过三道门：`ruff check`、`ruff format --check`、`basedpyright`（0 error 0 warning）。** 不许用「关了这条规则」代替修代码；要关某条规则，得在 `pyproject.toml` 里写明理由。

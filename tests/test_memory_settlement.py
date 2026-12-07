@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier.parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, Parcel, Receipt
 from courier.presets.memory_store import MemoryStore
+from courier.station import Route
 from courier.store import DeadLetter, ParcelStatus, ReceiptStatus, Settlement, Store, StoredParcel, StoreError
 
 
@@ -19,7 +20,7 @@ def _with_receipt(parcel: Parcel, receipt: Receipt) -> Parcel:
 
 
 def _store() -> MemoryStore:
-    return MemoryStore({("relay", "post"): lambda _: "source", ("send", "report"): lambda _: "out"})
+    return MemoryStore({Route("relay", "post"): lambda _: "source", Route("send", "report"): lambda _: "out"})
 
 
 def _children(count: int = 7) -> tuple[Parcel, ...]:
@@ -52,7 +53,10 @@ async def test_settlement_publishes_parent_with_ordered_children_but_never_rewri
 
 async def test_dead_child_does_not_undo_the_handoff_or_stop_its_sibling() -> None:
     store = MemoryStore(
-        {("relay", "post"): lambda _: "source", ("send", "report"): lambda p: f"dest:{p.metadata['destination']}"}
+        {
+            Route("relay", "post"): lambda _: "source",
+            Route("send", "report"): lambda p: f"dest:{p.metadata['destination']}",
+        }
     )
     parent = _parcel("post")
     a, b = (
@@ -151,7 +155,7 @@ async def test_an_exception_from_a_registered_selector_is_not_a_rejected_output(
             raise error("private provider failure")
         return "out"
 
-    store = MemoryStore({("relay", "post"): lambda _: "source", ("send", "report"): resource})
+    store = MemoryStore({Route("relay", "post"): lambda _: "source", Route("send", "report"): resource})
     parent = _parcel("parent")
     _ = await store.enqueue(parent)
     children = _children()

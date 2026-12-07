@@ -5,6 +5,7 @@ import pytest
 
 from courier.parcel import Delivered, Delivering, ErrorKind, Failure, Parcel, Receipt, ReceiptStatus
 from courier.presets.memory_store import MemoryStore
+from courier.station import Route
 from courier.store import ParcelStatus, Settlement
 
 
@@ -18,7 +19,7 @@ def _delivered(parcel: Parcel) -> Parcel:
 
 
 async def test_shared_resource_settles_in_admission_order_and_projects_each_heads_own_receipt() -> None:
-    store = MemoryStore({("send", "post"): lambda _: "shared", ("relay", "post"): lambda _: "shared"})
+    store = MemoryStore({Route("send", "post"): lambda _: "shared", Route("relay", "post"): lambda _: "shared"})
     assert await store.lane("shared") is None
     first_failure = Failure(kind=ErrorKind.TRANSIENT, message="timeout")
     second_failure = Failure(kind=ErrorKind.TRANSIENT, message="disconnected")
@@ -43,7 +44,7 @@ async def test_shared_resource_settles_in_admission_order_and_projects_each_head
 async def test_resuming_restores_position_without_preempting_an_executing_head(
     phase_of_b: Literal["waiting", "executing"], order_after_resume: tuple[str, ...]
 ) -> None:
-    store = MemoryStore({("send", "post"): lambda _: "shared"})
+    store = MemoryStore({Route("send", "post"): lambda _: "shared"})
     parcels = {
         "A": _parcel("A"),
         "B": _parcel("B", receipt=Receipt(state=Delivering(phase=phase_of_b))),
@@ -64,7 +65,7 @@ async def test_resuming_restores_position_without_preempting_an_executing_head(
 
 
 async def test_resource_deadline_survives_head_changes_and_an_empty_lane_but_not_across_resources() -> None:
-    store = MemoryStore({("send", "post"): lambda _: "shared", ("send", "notice"): lambda _: "other"})
+    store = MemoryStore({Route("send", "post"): lambda _: "shared", Route("send", "notice"): lambda _: "other"})
     early = datetime(2030, 1, 1, tzinfo=UTC)
     resource_until = early + timedelta(minutes=5)
     late = early + timedelta(minutes=10)

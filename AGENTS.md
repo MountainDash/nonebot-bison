@@ -19,7 +19,7 @@
 ## 硬约束（不可违反）
 
 1. **`courier` 不 import nonebot。** 有测试守着（`import courier` 之后 `sys.modules` 里不能有 `nonebot`）。见 [ADR 0001](docs/adr/0001-courier-has-no-nonebot-dependency.md)。
-2. **依赖白名单：`anyio`、`sqlalchemy`(Core)、`pydantic`。** 加任何其他运行时依赖都要先改规格与 ADR，不能顺手装。
+2. **依赖白名单：`anyio`、`sqlalchemy`(Core)、`pydantic`、`loguru`。** 加任何其他运行时依赖都要先改规格与 ADR，不能顺手装。
 3. **`Parcel` / `Receipt` 的全部字段必须能 `json` 往返。** 事件、锁、连接、任何运行时对象都不许进包裹。
 4. **不做以吞吐为理由的优化。** 规模基线是 10 源 / 200 订阅 / 50 目的地 / <500 条每天（见 specs/README 的约束基线）。
 5. **不跨 schema join。** courier 的表归 courier，bison 的表归 bison，共用 engine 但互不查询。

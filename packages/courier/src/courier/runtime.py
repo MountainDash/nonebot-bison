@@ -14,6 +14,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 import courier.station as station
 
 from .di import MissingCurrentParcelError, ParcelInputError
+from .log import Logger, TransportLog
 from .parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel
 from .store import EnqueueOutcome, Settlement, Store, WaitingHead
 
@@ -36,6 +37,7 @@ class Courier:
         store: Store[Parcel],
         registry: station.Registry,
         *,
+        logger: Logger,
         now: Callable[[], datetime] = _utcnow,
         delivery_timeout: float = 30,
         automated: bool = True,
@@ -44,6 +46,7 @@ class Courier:
             raise ValueError("delivery_timeout must be finite and positive")
         self._store = store
         self._registry = registry
+        self._log = TransportLog(logger)
         self._clock = now
         self._timeout = delivery_timeout
         self._automated = automated
@@ -65,15 +68,23 @@ class Courier:
         if self._started:
             raise RuntimeError("Courier already started")
         self._started = True
-        side_effecting_by_route = self._registry.freeze()
-        _ = self._now()
-        await host_tg.start(self._run, side_effecting_by_route)
+        try:
+            side_effecting_by_route = self._registry.freeze()
+            _ = self._now()
+            await host_tg.start(self._run, side_effecting_by_route)
+        except Exception as error:
+            self._log.error("startup_failed", error_type=type(error).__name__)
+            raise
 
     async def _run(
         self, side_effecting_by_route: Mapping[station.Route, bool], *, task_status: TaskStatus[None]
     ) -> None:
-        _ = await self._store.recover_interrupted(side_effecting_by_route)
-        await self._serve(task_status)
+        for parcel_id in await self._store.recover_interrupted(side_effecting_by_route):
+            self._log.info("execution_recovered", parcel_id=parcel_id)
+        try:
+            await self._serve(task_status)
+        finally:
+            self._log.info("service_stopped")
 
     async def _serve(self, task_status: TaskStatus[None]) -> None:
         send, receive = anyio.create_memory_object_stream[WaitingHead](1)
@@ -85,13 +96,15 @@ class Courier:
                     wait = self.subscribe_wakeup()
                     try:
                         heads = await self._heads() if self._automated and not self._busy else []
-                    except Exception:
+                    except Exception as error:
                         if self._assignments is None:  # The initial scheduling read is part of readiness.
                             raise
+                        self._log.error("scheduling_failed", error_type=type(error).__name__)
                         await anyio.sleep(_SYSTEM_BACKOFF)
                         continue
                     if self._assignments is None:
                         self._assignments = send
+                        self._log.info("service_ready", automated=self._automated)
                         task_status.started()
                     if not self._automated:
                         await anyio.sleep_forever()
@@ -117,8 +130,15 @@ class Courier:
         """Pass this bound method to producers; a relay returns its children for atomic settlement instead."""
         if self._assignments is None:
             raise RuntimeError("Courier is not ready")
-        outcome = await self._store.enqueue(parcel)
+        try:
+            outcome = await self._store.enqueue(parcel)
+        except Exception as error:
+            self._log.error("admission_failed", parcel_id=parcel.id, error_type=type(error).__name__)
+            raise
         self.wake()
+        self._log.debug(
+            "admission_finished", parcel_id=parcel.id, root_id=parcel.waybill.root_id, outcome=outcome.value
+        )
         return outcome
 
     async def _heads(self) -> list[WaitingHead]:
@@ -171,22 +191,47 @@ class Courier:
         task_status.started()
         async for head in receive:
             resource = head.resource
+            operation = "begin_attempt"
             try:
                 pending = self._unsettled.get(resource)
                 if pending is None:
                     parcel = await self._store.begin_attempt(head.parcel_id, now=self._now())
                     if parcel is None:
+                        self._log.debug("selection_not_started", parcel_id=head.parcel_id, resource=resource)
                         continue
+                    self._log.debug(
+                        "execution_started",
+                        parcel_id=parcel.id,
+                        root_id=parcel.waybill.root_id,
+                        resource=resource,
+                    )
+                    operation = "invoke"
                     pending = await self._execute(parcel)
+                else:
+                    self._log.debug(
+                        "settlement_retry_started",
+                        parcel_id=pending.parcel.id,
+                        root_id=pending.parcel.waybill.root_id,
+                        resource=resource,
+                    )
+                operation = "settle"
                 try:
-                    _ = await self._store.settle(pending)
+                    result = await self._store.settle(pending)
                 except Exception:
                     self._unsettled[resource] = pending
                     raise
                 _ = self._unsettled.pop(resource, None)
                 _ = self._backoff.pop(resource, None)
-            except Exception:
+                self._log.settled(pending.parcel, resource, result.status)
+            except Exception as error:
                 # An uncommitted execution remains in the store. Never settle it as a business failure.
+                self._log.error(
+                    "delivery_system_failed",
+                    operation=operation,
+                    parcel_id=head.parcel_id,
+                    resource=resource,
+                    error_type=type(error).__name__,
+                )
                 self._backoff[resource] = self._now() + timedelta(seconds=_SYSTEM_BACKOFF)
             finally:
                 self._busy = False

@@ -112,7 +112,7 @@ M2 的进程强杀测试证明进程崩溃原子性；已提交事务的断电�
 | 调度心跳、最后推进时间、关闭排干结果 | 发现调度假死 |
 | 人工重投次数与结果 | 管理动作审计 |
 
-结构化日志携带 `root_id / parcel_id / source_id / subscription_id / destination_id / 不透明 resource`，不得携带 secret。计数器重启语义、Gauge 与持久表事实必须区分；网页红点和死信记录是持久事实，进程内 counter 不是审计真相。
+日志统一走装配时注入的 Loguru logger。输出位置、级别、过滤和格式由宿主或独立程序配置；courier 不读取 NoneBot logger，也不增删 sink。结构化日志按事件记录已掌握的 `root_id / parcel_id / 不透明 resource`、实际投递状态或错误类别；业务侧需要时补充安全的 `source_id / subscription_id / destination_id`。不得携带 secret、载荷、metadata、原始异常消息或含局部变量的 traceback。计数器重启语义、Gauge 与持久表事实必须区分；网页红点和死信记录是持久事实，进程内 counter 不是审计真相。
 
 管理员通知区分「已生成、已尝试、已确认送达」。私聊通知是 best-effort，失败要聚合、去重并留下持久红点与日志；不能承诺故障发送链一定把通知送达。
 

@@ -1,6 +1,6 @@
 # courier — 运输内核
 
-零 NoneBot 依赖（[ADR 0001](../adr/0001-courier-has-no-nonebot-dependency.md)）。内核依赖白名单为 `anyio`、`sqlalchemy`（Core）与 `pydantic`，不依赖事件框架。
+零 NoneBot 依赖（[ADR 0001](../adr/0001-courier-has-no-nonebot-dependency.md)）。内核依赖白名单为 `anyio`、`sqlalchemy`（Core）、`pydantic` 和用于[实例日志](../adr/0009-courier-logger-is-injected.md)的 `loguru`，不依赖事件框架。
 
 ## 1. 职责与非职责
 
@@ -88,6 +88,7 @@ Receipt {
 `courier.station.Registry` 按地址登记站点。内存 Store 和运输器使用宿主创建的同一份注册表；需要区分其他注册表时可在导入处起别名：
 
 ```python
+from loguru import logger  # 也可以传宿主已有的 Loguru logger
 
 from courier import Courier
 from courier.di import FromPayload
@@ -102,7 +103,7 @@ register = registry.register
 async def send(sender: Sender, content: SendPayload = FromPayload()) -> None:
     await sender.send(content)
 
-courier = Courier(store, registry, delivery_timeout=30)
+courier = Courier(store, registry, logger=logger, delivery_timeout=30)
 await courier.start(host_tg)
 await courier.post(parcel)
 ```
@@ -174,7 +175,7 @@ lane {
 
 独立运行时，运输服务负责等到期、选择信道，把一个 head 交给唯一 worker。选到的快照不是执行许可：worker 必须重新核对该 head 仍在原信道等待且已到期，短事务提交前不调用站点。以最后一次交接的资源为游标，在当前到期的资源之间轮转；不依赖后端遍历顺序。
 
-宿主组合调度时用 `Courier(store, registry, automated=False)`；`start(host_tg)` 仍启动唯一 worker，但不扫描信道。宿主先用 `wait = courier.subscribe_wakeup()` 捕获本轮通知，再用 `await courier.next_due_at()` 比较源与信道期限；选择信道时 `await courier.dispatch_one()` 至多交接一个 head，立即返回是否已交接，不等待站点完成。无工作时把 `wait()` 纳入同一调度循环的等待。必须**先订阅后查询**，否则查询与等待之间的提交可能丢失通知。worker 忙时不交接第二件；结束时重新唤醒。
+宿主组合调度时用 `Courier(store, registry, logger=logger, automated=False)`；`start(host_tg)` 仍启动唯一 worker，但不扫描信道。宿主先用 `wait = courier.subscribe_wakeup()` 捕获本轮通知，再用 `await courier.next_due_at()` 比较源与信道期限；选择信道时 `await courier.dispatch_one()` 至多交接一个 head，立即返回是否已交接，不等待站点完成。无工作时把 `wait()` 纳入同一调度循环的等待。必须**先订阅后查询**，否则查询与等待之间的提交可能丢失通知。worker 忙时不交接第二件；结束时重新唤醒。
 
 宿主创建并启动一个 `Courier` 实例。只负责投递的入口点可在构造时接收绑定方法 `post=courier.post`（`Callable[[Parcel], Awaitable[EnqueueOutcome]]`），随后 `await post(parcel)`；需要调度能力的组件才接收整个实例，不从全局查找运输器。
 
@@ -302,6 +303,10 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 ```
 
 `resource` 必须是不透明标识。bison 在出口重新脱敏，不能把这里的 `config` 自动等同于可公开配置。
+
+`Courier(..., logger=...)` 只使用调用方提供的 Loguru logger，保留其绑定上下文。运输事件另带 `component=courier` 和事件名：就绪/停止、中断恢复、入队及执行开始、结算和故障。`delivery_settled.status` 来自 Store 的实际返回值，不把已拒绝的输出记成成功，不把写入故障记成死信。日志的过滤、输出和生命周期归调用方；日志失败不触发业务重试，也不取代存储事实。
+
+排查一次已派发的投递时，`selection_not_started`（DEBUG）表示 Store 复核后未开始执行，不推断是暂停、换了 head 还是尚未到期。`settlement_retry_started`（DEBUG）表示 worker 正在重试已有写集，不是再次调用站点，也不代表结算已经成功。
 
 `parcel_status(ids)` 只投影 `receipt.state.status` 的五态标签，不展开运输阶段或失败详情。它提供批量状态对账，供 bison GC 使用，避免跨 schema join。运输事件可用于指标和日志，但 GC 的正确性不得依赖事件零丢失；周期状态对账才是兜底。
 

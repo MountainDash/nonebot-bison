@@ -73,6 +73,7 @@ version = "0.1.0"
 source = { editable = "packages/courier" }
 dependencies = [
     { name = "anyio" },
+    { name = "loguru" },
     { name = "pydantic" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
@@ -80,6 +81,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.4" },
+    { name = "loguru", specifier = ">=0.7,<1" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
 ]

@@ -9,6 +9,7 @@ from unittest.mock import patch
 import anyio
 import pytest
 from anyio.abc import TaskGroup
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier import Courier
@@ -64,7 +65,7 @@ async def test_start_freezes_registration_and_waits_for_recovery_before_entering
     registry = Registry()
     registry.register("send", send, kind="post", channel="endpoint", resource=lambda p: p.id, side_effecting=True)
     store = GatedRecovery(registry.resources)
-    courier = Courier(store, registry, now=_Clock(), delivery_timeout=2)
+    courier = Courier(store, registry, logger=logger, now=_Clock(), delivery_timeout=2)
     interrupted = _parcel("interrupted", receipt=Receipt(state=Delivering(phase="executing")))
     waiting = _parcel("waiting")
     _ = await store.enqueue(interrupted)
@@ -108,7 +109,7 @@ async def test_start_reports_both_resource_profile_conflicts_and_missing_station
     _ = await store.enqueue(parcel)
     async with _host() as host:
         with pytest.raises(ExceptionGroup) as caught:
-            await Courier(store, registry).start(host)
+            await Courier(store, registry, logger=logger).start(host)
         assert caught.value.subgroup(ValueError) is not None
         assert caught.value.subgroup(DependencyValidationError) is not None
         assert (await store.read(parcel.id)).parcel == parcel
@@ -130,7 +131,7 @@ async def test_recovery_failure_reaches_start_without_leaving_work_in_the_host()
     registry.register("send", station, kind="post", channel="room", resource=lambda _: "room")
     store = FailedRecovery(registry.resources)
     _ = await store.enqueue(_parcel("waiting"))
-    courier = Courier(store, registry, now=_Clock(), delivery_timeout=2)
+    courier = Courier(store, registry, logger=logger, now=_Clock(), delivery_timeout=2)
 
     async with _host() as host:
         before = {t.id for t in anyio.get_running_tasks()}
@@ -161,7 +162,7 @@ async def test_uncommitted_execution_marker_does_not_invoke_the_station() -> Non
     registry = Registry()
     registry.register("send", station, kind="post", channel="room", resource=lambda _: "room")
     store = FailedMarker(registry.resources)
-    courier = Courier(store, registry, now=_Clock(), delivery_timeout=2)
+    courier = Courier(store, registry, logger=logger, now=_Clock(), delivery_timeout=2)
     parcel = _parcel("unchanged")
     async with _host() as host:
         await courier.start(host)
@@ -190,7 +191,7 @@ async def test_due_lane_takes_its_turn_while_another_lane_has_more_ready_heads()
     store = MemoryStore(registry.resources)
     for id_ in ("A1", "A2", "B1", "B2"):
         _ = await store.enqueue(_parcel(id_))
-    courier = Courier(store, registry, now=_Clock(), delivery_timeout=2)
+    courier = Courier(store, registry, logger=logger, now=_Clock(), delivery_timeout=2)
     async with _host() as host:
         await courier.start(host)
         await started.wait()
@@ -216,7 +217,7 @@ async def test_resource_pacing_uses_the_injected_clock_across_heads() -> None:
     store = MemoryStore(registry.resources)
     for id_ in ("first", "second"):
         _ = await store.enqueue(_parcel(id_))
-    courier = Courier(store, registry, now=clock, delivery_timeout=2)
+    courier = Courier(store, registry, logger=logger, now=clock, delivery_timeout=2)
     async with _host() as host:
         await courier.start(host)
         await first.wait()
@@ -243,7 +244,7 @@ async def test_autonomous_scheduler_wakes_at_a_future_deadline_without_another_p
 
     routes = Registry()
     routes.register("send", station, kind="post", channel="room", resource=lambda _: "room")
-    courier = Courier(MemoryStore(routes.resources), routes)
+    courier = Courier(MemoryStore(routes.resources), routes, logger=logger)
     async with _host() as host:
         await courier.start(host)
         deadline = datetime.now(UTC) + timedelta(milliseconds=50)
@@ -284,7 +285,7 @@ async def test_timeout_joins_child_cleanup_before_next_lane_and_keeps_host_sibli
     registry.register("send", slow, kind="post", channel="x", resource=lambda _: "x", side_effecting=True)
     registry.register("next", fast, kind="post", channel="y", resource=lambda _: "y")
     store = MemoryStore(registry.resources)
-    courier = Courier(store, registry, now=_Clock(), delivery_timeout=0.1)
+    courier = Courier(store, registry, logger=logger, now=_Clock(), delivery_timeout=0.1)
     async with _host() as host:
         _ = host.start_soon(unrelated)
         await courier.start(host)
@@ -320,7 +321,7 @@ async def test_host_driven_step_only_wakes_on_commit_and_does_not_wait_for_the_s
     store = MemoryStore(routes.resources)
     routes.register("send", relay, channel="from", kind="post", resource=lambda _: "source")
     routes.register("next", accept, channel="to", kind="post", resource=lambda _: "sink")
-    courier = Courier(store, routes, now=clock, automated=False)
+    courier = Courier(store, routes, logger=logger, now=clock, automated=False)
     parent = _parcel("parent")
     async with _host() as host:
         await courier.start(host)
@@ -388,7 +389,7 @@ async def test_decorated_relay_can_branch_while_processing_without_publishing_ea
         received[parcel.waybill.address] = text
 
     registry.register("send", accept, kind="post", channel="send", resource=lambda _: "send")
-    courier = Courier(store, registry, now=_Clock(), automated=False)
+    courier = Courier(store, registry, logger=logger, now=_Clock(), automated=False)
     parent = Parcel.new(id="p", address="relay", kind="post", payload="news", metadata={"room": "A"})
     children = ["p:archive", "p:send"]
     async with _host() as host:
@@ -441,7 +442,7 @@ async def test_uncommitted_settlement_is_retried_without_another_side_effect_or_
     routes = Registry()
     routes.register("send", station, kind="post", channel="dest", resource=lambda p: p.id, side_effecting=True)
     store = FailOnce(routes.resources)
-    courier = Courier(store, routes, now=clock, automated=False)
+    courier = Courier(store, routes, logger=logger, now=clock, automated=False)
     async with _host() as host:
         await courier.start(host)
         _ = await courier.post(_parcel("X"))
@@ -475,7 +476,7 @@ async def test_persisted_bad_input_and_missing_invocation_context_settle_differe
     routes = Registry()
     routes.register("send", send, channel="room", kind="post", resource=lambda _: "room")
     store = MemoryStore(routes.resources)
-    courier = Courier(store, routes, automated=False)
+    courier = Courier(store, routes, logger=logger, automated=False)
     parcel = _parcel("p")
     if missing_delivery:
         parcel.metadata["label"] = "valid"
@@ -520,7 +521,7 @@ async def test_cancelled_station_future_backs_off_but_host_cancellation_leaves_a
     routes = Registry()
     routes.register("send", station, channel="destination", resource=lambda p: p.id, kind="post", side_effecting=True)
     store = MemoryStore(routes.resources)
-    courier = Courier(store, routes, now=clock, automated=False)
+    courier = Courier(store, routes, logger=logger, now=clock, automated=False)
     async with _host() as host:
         await courier.start(host)
         _ = await courier.post(_parcel("X"))

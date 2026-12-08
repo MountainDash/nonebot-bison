@@ -60,6 +60,15 @@ PR 描述里必须有这五行：
 
 配套规则：overload 的实现签名允许 `Any`，但必须注释「类型由 overload 承载」；关闭 basedpyright 规则一律先在 `pyproject.toml` 写明理由（同硬约束 10）。
 
+## 工作方式：组合、注入与可替换
+
+内核的形状是「宿主拥有运行时，内核拥有语义」：可替换部件由调用方传入实例，替换后由同一套行为测试证明等价。
+
+- **复用行为靠组合，不靠基类。** 需要替换某个部件时，给它一个协议并把实现组合进使用者；使用者不从基类继承行为。继承只留给它擅长的场景：异常层级、框架要求的模型基类、协议签名校验。
+- **协议可以显式继承，但基类不放实现。** `MemoryStore(Store[Parcel])` 继承协议是为了让 `@override` 有校验对象。共享逻辑留在各实现里，不上移到协议或公共基类。测试可以继承具体后端并只覆盖一个方法来注入故障，生产代码不这样做。
+- **依赖只从宿主边界注入。** engine、logger sink、任务组、时钟由调用方创建并传入，courier 不自建、不从全局查找（[ADR 0003](docs/adr/0003-di-open-vocabulary-closed-mechanism.md) / [0004](docs/adr/0004-store-sqlalchemy-core.md) / [0009](docs/adr/0009-courier-logger-is-injected.md)）。内核内部的协作者由使用者自己构造，不为它们开放注入点。
+- **可替换性由行为测试证明。** `Store` 的每个后端都要经 `Store[ParcelT]` 协议类型跑完同一套语义测试；后端独有的方法不进协议。增删协议方法时同步所有后端；换后端要重跑恢复矩阵（见 PLAN M2）。
+
 ## 工作方式：命名
 
 给类型命名时先问：**去掉前缀是在删重复，还是在删含义？** 模块名已给足上下文时用短名，如 `station.Output`、`station.Route`。跨模块签名可用 `Mapping[station.Route, bool]`，由模块限定说明这是站点路由；`receipt.route` 表示投递凭据的途经链。调用方遇到同名类型时可用 `as` 区分。异常名应在单独出现在 traceback 或日志里时也能说明问题，如 `InvalidStationOutput`。

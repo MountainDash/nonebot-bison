@@ -17,6 +17,7 @@ bison = { workspace = true }
 
 [dependency-groups]
 dev = [
+    "aiosqlite>=0.21",
     "basedpyright>=1.40.2",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",

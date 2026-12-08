@@ -11,7 +11,7 @@
 1. **每个里程碑结束时系统必须是能跑的。** 没有「中间态不可运行」的里程碑。
 2. **每个里程碑结束时必须 commit + tag + 可运行 + 测试通过。** 里程碑之间的工作区不留给下一个人。
 3. **任一里程碑不超过 1.5 周。** 超过就说明它该拆，不是说明它难。
-4. **不引入未被规格要求的依赖。** 规格允许 `anyio`、`sqlalchemy`(Core)、`pydantic` 和 `loguru`，其它依赖仍须先改规格与 ADR。
+4. **不引入未被规格要求的依赖。** 规格允许 `anyio`、`sqlalchemy`（声明表和 Core 读写）、`pydantic` 和 `loguru`，其它依赖仍须先改规格与 ADR。
 5. **里程碑顺序是依赖顺序，不是优先级。** 后续网页与迁移不能反过来迫使内核补语义。
 6. **每个里程碑拆成一个链式 PR 栈**。栈内一个 PR 只做一件事，默认约 400 行实质变更（不含测试、fixture、生成物/锁文件、纯 import/export 与纯格式调整），合并后主干测试全绿。
 7. **测试与实现在同一个 PR 里。** 不允许「先实现、后补测」，也不允许「最后来一个测试 PR 收口」；唯一的测试集中补充点是里程碑验收 PR，它不得夹带实现。
@@ -76,8 +76,8 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 11 | 为安全停止实现 `close()` 状态机、closing 拒绝 `post()` 与 cancel-and-await | 10 |
 | 11b | 为让后续后端与组件接入遵守同一替换纪律，在 `AGENTS.md` 记录组合、宿主注入与可替换性的工作方式 | 11 |
 | **M2 — SQLite 持久化与恢复** | | |
-| 12 | 为持久化全部状态建立含 `resource_available_at` 的 parcels / lanes / dead_letters / 版本表、索引与手写 DDL | 11 |
-| 13 | 为保持内存语义实现 SQLAlchemy Core Store 与统一事务 `settle` | 12 |
+| 12 | 为持久化全部状态，用声明类定义含 `resource_available_at` 的 parcels / lanes / dead_letters / 版本表及索引，生成初始 DDL | 11 |
+| 13 | 为保持内存语义，基于 SQLAlchemy Core 实现 `SQLiteStore` 与统一事务 `settle` | 12 |
 | 14 | 为验证崩溃原子性建立故障注入工具并把 M1 语义套件切换到 SQLite | 13 |
 | 15 | 为明确 SQLite 耐久边界建立部署档案（WAL、`synchronous=FULL`、busy timeout、短事务）及恢复测试 | 14 |
 | 16 | 为无跨 schema join 的对账实现批量 `parcel_status`，以及保留 `resource_available_at` 的 lane 重建测试 | 15 |
@@ -188,7 +188,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 
 **产出**
 
-- SQLAlchemy Core Store、完整 schema、手写版本迁移与内存语义复用；`resource_available_at` 持久化并跨 head/重启保留。
+- 基于 SQLAlchemy Core 的 `SQLiteStore`、声明式 schema 和显式版本迁移，复用内存后端的运输语义。`resource_available_at` 持久化并跨 head/重启保留。
 - 崩溃注入矩阵与批量 `parcel_status`。
 - **SQLite 部署档案**：WAL、`synchronous=FULL`、busy timeout、短事务；这些参数不进入跨 Store 通用契约。
 
@@ -331,7 +331,7 @@ M0 ──> M1 ──> M2 ──> M3 ──> M4 ──> M5
 | 多进程 / 分布式运输器 | 非目标；当前也不开放多 worker，避免引入未验证的 claim/lease 复杂度 |
 | 以吞吐为理由增加 worker 或优化查询 | 500 条/天不构成需求；只有确认口径下的延迟证据才能促使重审 |
 | 把 SQLite WAL/FULL 等参数写进 Store 通用接口 | 它们只属于 SQLite 部署档案 |
-| Alembic（M2 之前） | 先手写 DDL，表稳定后再引 |
+| Alembic（M2 之前） | 初始建库由声明类生成 DDL，表稳定后再评估迁移工具 |
 | 旧 admin 的 API 形状 | 旧路由绑定旧模型，且不能表达新对象级权限 |
 | entry points 发现子包 | 会形成第二套发现机制 |
 | 多源类型齐上 | M3 只做 RSS，M4 再用第二 Fetcher 验证边界 |

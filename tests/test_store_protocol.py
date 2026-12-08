@@ -88,7 +88,7 @@ assert not loaded, loaded
 
 
 def test_courier_source_never_creates_its_own_database_runtime() -> None:
-    """engine 由宿主注入；courier 源码不得自建运行时或写死数据库方言。"""
+    """engine 由宿主注入，courier 不自建运行时或内置数据库连接串。"""
     forbidden = ("create_async_engine", "create_engine", "sqlite+", "postgresql+", "mysql+", "mssql+")
     source_root = pathlib.Path(__file__).parent.parent / "packages" / "courier" / "src"
 

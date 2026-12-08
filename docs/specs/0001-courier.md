@@ -1,6 +1,6 @@
 # courier — 运输内核
 
-零 NoneBot 依赖（[ADR 0001](../adr/0001-courier-has-no-nonebot-dependency.md)）。内核依赖白名单为 `anyio`、`sqlalchemy`（Core）、`pydantic` 和用于[实例日志](../adr/0009-courier-logger-is-injected.md)的 `loguru`，不依赖事件框架。
+零 NoneBot 依赖（[ADR 0001](../adr/0001-courier-has-no-nonebot-dependency.md)）。内核依赖白名单为 `anyio`、`sqlalchemy`（声明表和 Core 读写）、`pydantic` 和用于[实例日志](../adr/0009-courier-logger-is-injected.md)的 `loguru`，不依赖事件框架。
 
 ## 1. 职责与非职责
 
@@ -297,7 +297,7 @@ bison 根据死亡阶段、必要快照和当前有效计划选择 `requeue_from
 
 见 [ADR 0004](../adr/0004-store-sqlalchemy-core.md)。
 
-`Store` 负责入队、取 head、统一结算、状态查询、调度投影、死信与统计。协议约束的是已创建的实例，不统一后端构造签名。宿主选择具体实现，传入该实现要求的依赖，再把实例交给运输器。持久化实现基于 SQLAlchemy 2.0 async **Core**，必须接收宿主的 `AsyncEngine`；进程内实现不接收 engine。
+`Store` 协议约束已创建实例的运输行为，不包含数据库方言参数，也不统一后端构造签名。首版提供进程内的 `MemoryStore` 和持久化的 `courier.presets.sqlite_store.SQLiteStore`。后者仅支持 SQLite，通过 SQLAlchemy 2.0 async **Core** 读写宿主提供的 `AsyncEngine`。传入其他方言时，建表入口和 Store 构造器都必须拒绝。
 
 `courier.store` 定义可以在后端之间复用的存储数据：`StoredParcel` 是包裹与其冻结资源，`Lane` 是信道的调度视图，`DeadLetter` 是终止投递代的审计记录。`waiting_heads()` 返回 `WaitingHead(resource, parcel_id, due_at)`：每项都是真实存在的等待包裹，`due_at=None` 表示现在可执行，未来的期限供计算下一次唤醒。worker 只向 `begin_attempt(parcel_id, *, now)` 传要执行的包裹；Store 从原行读取冻结资源，原子重核、标记 `executing` 并返回快照。陈旧、已暂停或未到期的选择返回 `None`，不得改取下一件。启动时 `recover_interrupted(side_effecting_by_route)` 一次性还原中断的执行，返回本次成功恢复的包裹 ID 以便提交后记录。映射键是 `station.Route(address, kind)`，`False` 表示明确无外部副作用；缺项不是 `False`。这三种操作由 Store 自行完成，不能交给尚未提交的宿主外部事务。共享数据类型不等于共享访问方式：`MemoryStore.read()`、`lane()`、`dead_letter()` 和 `set_held()` 是该实现的入口，不要求其他后端照搬。只有调用方确实需要所有后端承诺相同行为时，才把方法加入 `Store` 协议。
 

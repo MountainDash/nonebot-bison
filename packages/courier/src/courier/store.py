@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 import courier.station as station
 
-from .parcel import Failure, Parcel, ReceiptStatus, Waybill
+from .parcel import Failure, JsonValue, Parcel, ReceiptStatus, Waybill
 
 __all__ = [
     "DeadLetter",
@@ -99,6 +99,13 @@ class DeadLetter:
     route: tuple[str, ...]
     attempt_count: int
     last_failure: Failure | None
+    outcome_unknown: bool = False
+    requeued_to: str | None = None
+
+    @property
+    def stage(self) -> station.Route:
+        """The station route where this generation ended."""
+        return station.Route.from_waybill(self.waybill)
 
     @classmethod
     def from_parcel(cls, parcel: Parcel) -> Self:
@@ -109,6 +116,34 @@ class DeadLetter:
             receipt.route,
             receipt.attempts.get(parcel.waybill.address, 0),
             receipt.last_failure,
+            outcome_unknown=receipt.outcome_unknown,
+        )
+
+    def repack(
+        self,
+        *,
+        new_id: str,
+        requeue_from: str,
+        route: station.Route,
+        payload: JsonValue,
+        now: datetime,
+        metadata: dict[str, JsonValue] | None = None,
+        content_hash: str | None = None,
+    ) -> Parcel:
+        """Build a fresh candidate from the host's inputs. Only requeue can admit it and record its id."""
+        if not requeue_from:
+            raise ValueError("a redelivery requires a requeue_from entry point")
+        return Parcel.new(
+            id=new_id,
+            address=route.address,
+            kind=route.kind,
+            payload=payload,
+            metadata=metadata,
+            content_hash=content_hash,
+            retry_of=self.parcel_id,
+            requeue_from=requeue_from,
+            generation=self.waybill.generation + 1,
+            created_at=now,
         )
 
 
@@ -152,7 +187,8 @@ class Store[ParcelT](Protocol):
 
         Same id with same content_hash returns ``ALREADY_EXISTS`` without altering stored
         lineage; same id with a different content_hash must raise ``ParcelConflictError``
-        (do not swallow conflicts with ``ON CONFLICT DO NOTHING``).
+        (do not swallow conflicts with ``ON CONFLICT DO NOTHING``). New roots carrying retry_of must go through
+        requeue so their source dead letter records the successor in the same transaction.
         """
         ...
 
@@ -183,6 +219,27 @@ class Store[ParcelT](Protocol):
 
         Rejected outputs are discarded and the parent is written as DEAD; storage faults
         raise instead. With a caller-owned connection, the returned write is not a commit.
+        """
+        ...
+
+    async def requeue(
+        self,
+        dead_id: str,
+        *,
+        new_id: str,
+        requeue_from: str,
+        route: station.Route,
+        payload: JsonValue,
+        now: datetime,
+        metadata: dict[str, JsonValue] | None = None,
+        content_hash: str | None = None,
+        connection: AsyncConnection | None = None,
+    ) -> ParcelT:
+        """Atomically link the dead letter to a fresh waiting root and admit it under a newly selected resource.
+
+        The new root records retry_of=dead_id, generation+1 and the host's entry point. Return its detached
+        snapshot. Once linked, return the recorded successor even if the request supplies a different plan.
+        A missing dead letter, occupied new id or failed admission leaves both sides untouched.
         """
         ...
 

@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
+from random import random
 from typing import final
 
 import anyio
@@ -13,15 +14,17 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 
 import courier.station as station
 
-from .di import MissingCurrentParcelError, ParcelInputError
+from .di import BoundCall, MissingCurrentParcelError, ParcelInputError
+from .events import DeliverySettled, Event, ExecutionRecovered, Observer
 from .log import Logger, TransportLog
-from .parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel
+from .parcel import Dead, Delivered, Delivering, ErrorKind, Failure, JsonValue, Parcel
 from .store import EnqueueOutcome, Settlement, Store, WaitingHead
 
 __all__ = ["Courier"]
 
 _SYSTEM_BACKOFF = 1.0
 _RETRY_DELAYS = (timedelta(seconds=5), timedelta(seconds=30))
+_ZERO = timedelta(0)
 
 
 def _utcnow() -> datetime:
@@ -38,15 +41,21 @@ class Courier:
         registry: station.Registry,
         *,
         logger: Logger,
+        observe: Observer | None = None,
         now: Callable[[], datetime] = _utcnow,
         delivery_timeout: float = 30,
         automated: bool = True,
+        retry_jitter: timedelta = _ZERO,
     ) -> None:
         if not isfinite(delivery_timeout) or delivery_timeout <= 0:
             raise ValueError("delivery_timeout must be finite and positive")
+        if retry_jitter < _ZERO:
+            raise ValueError("retry_jitter must be nonnegative")
+        self._retry_jitter = retry_jitter
         self._store = store
         self._registry = registry
         self._log = TransportLog(logger)
+        self._observe = observe
         self._clock = now
         self._timeout = delivery_timeout
         self._automated = automated
@@ -57,6 +66,13 @@ class Courier:
         self._changed = anyio.Event()
         self._backoff: dict[str, datetime] = {}
         self._unsettled: dict[str, Settlement[Parcel]] = {}
+
+    def _notify(self, event: Event) -> None:
+        if self._observe is not None:
+            try:
+                self._observe(event)
+            except (Exception, anyio.get_cancelled_exc_class()) as error:
+                self._log.error("observer_failed", observed_event=type(event).__name__, error_type=type(error).__name__)
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -81,6 +97,7 @@ class Courier:
     ) -> None:
         for parcel_id in await self._store.recover_interrupted(side_effecting_by_route):
             self._log.info("execution_recovered", parcel_id=parcel_id)
+            self._notify(ExecutionRecovered(parcel_id))
         try:
             await self._serve(task_status)
         finally:
@@ -140,6 +157,33 @@ class Courier:
             "admission_finished", parcel_id=parcel.id, root_id=parcel.waybill.root_id, outcome=outcome.value
         )
         return outcome
+
+    async def requeue(
+        self,
+        dead_id: str,
+        *,
+        new_id: str,
+        requeue_from: str,
+        route: station.Route,
+        payload: JsonValue,
+        metadata: dict[str, JsonValue] | None = None,
+        content_hash: str | None = None,
+    ) -> Parcel:
+        """Return the dead letter's committed successor and wake the scheduler."""
+        if self._assignments is None:
+            raise RuntimeError("Courier is not ready")
+        successor = await self._store.requeue(
+            dead_id,
+            new_id=new_id,
+            requeue_from=requeue_from,
+            route=route,
+            payload=payload,
+            metadata=metadata,
+            content_hash=content_hash,
+            now=self._now(),
+        )
+        self.wake()
+        return successor
 
     async def _heads(self) -> list[WaitingHead]:
         heads: list[WaitingHead] = []
@@ -223,6 +267,7 @@ class Courier:
                 _ = self._unsettled.pop(resource, None)
                 _ = self._backoff.pop(resource, None)
                 self._log.settled(pending.parcel, resource, result.status)
+                self._notify(DeliverySettled(pending.parcel.id, result.status))
             except Exception as error:
                 # An uncommitted execution remains in the store. Never settle it as a business failure.
                 self._log.error(
@@ -240,45 +285,73 @@ class Courier:
     async def _execute(self, parcel: Parcel) -> Settlement[Parcel]:
         address = parcel.waybill.address
         receipt = parcel.receipt
+        if receipt.attempts.get(address, 0) >= 1 + len(_RETRY_DELAYS):
+            reason = receipt.last_failure or Failure(
+                kind=ErrorKind.PERMANENT, message="station attempt budget exhausted"
+            )
+            exhausted = receipt.model_copy(update={"state": Dead(), "last_failure": reason})
+            return Settlement(parcel.model_copy(update={"receipt": exhausted}))
         target = self._registry.lookup(station.Route.from_waybill(parcel.waybill))
         produced: tuple[Parcel, ...] = ()
         failure: Failure | None = None
         uncertain = False
-        available = None
+        call: BoundCall[station.Output] | None = None
+        retry_after = _ZERO
+
         if target is None:
             failure = Failure(kind=ErrorKind.ROUTING, message="unregistered station route")
         else:
             try:
                 with anyio.move_on_after(self._timeout) as scope:
                     # Give the station its own parcel. Its mutable JSON is not the worker's audit record.
-                    produced = await target.invoke(parcel.model_copy(deep=True))
+                    call = await target.bind(parcel.model_copy(deep=True))
+                    produced = await station.collect(await call.invoke())
                 if scope.cancel_called or anyio.current_time() >= scope.deadline:
                     raise TimeoutError
             except anyio.get_cancelled_exc_class():
                 # A station may await a cancelled child without the host having cancelled this worker.
                 await checkpoint_if_cancelled()
+                if call is None or not call.started:
+                    raise RuntimeError("dependency preparation interrupted") from None
                 uncertain = target.side_effecting
                 failure = Failure(kind=ErrorKind.TRANSIENT, message="station call interrupted")
             except MissingCurrentParcelError:
                 raise
             except ParcelInputError, station.InvalidStationOutput:
                 failure = Failure(kind=ErrorKind.PERMANENT, message="invalid station input or output")
+            except station.StationFailure as error:
+                if call is None or not call.started:
+                    raise
+                uncertain = error.outcome_unknown
+                failure = Failure(kind=error.kind, message=f"station reported {error.kind.value}")
+                if error.retry_after is not None:
+                    retry_after = error.retry_after
             except (TimeoutError, ConnectionError) as error:
+                if call is None or not call.started:
+                    raise
                 uncertain = target.side_effecting
-                failure = Failure(kind=ErrorKind.TRANSIENT, message=type(error).__name__)
-            if target.min_interval:
-                available = self._now() + target.min_interval
+                failure = Failure(
+                    kind=ErrorKind.TRANSIENT,
+                    message=("station timed out" if isinstance(error, TimeoutError) else "station connection lost"),
+                )
 
-        attempts = {**receipt.attempts, address: receipt.attempts.get(address, 0) + 1}
+        finished_at = self._now()
+        entered = call is not None and call.started
+        if entered and target is not None:
+            retry_after = max(retry_after, target.min_interval)
+        available = finished_at + retry_after if retry_after else None
+        attempts = receipt.attempts.copy()
+        if entered:
+            attempts[address] = attempts.get(address, 0) + 1
         state: Delivered | Delivering | Dead = Delivered()
         if failure is not None:
             produced = ()
-            n = attempts[address]
-            state = (
-                Delivering(next_attempt_at=self._now() + _RETRY_DELAYS[n - 1])
-                if failure.kind is ErrorKind.TRANSIENT and n <= len(_RETRY_DELAYS)
-                else Dead()
-            )
+            state = Dead()
+            if failure.kind is ErrorKind.TRANSIENT and attempts[address] <= len(_RETRY_DELAYS):
+                delay = _RETRY_DELAYS[attempts[address] - 1]
+                if self._retry_jitter:
+                    delay += self._retry_jitter * random()
+                state = Delivering(next_attempt_at=finished_at + delay)
         updated = receipt.model_copy(
             update={
                 "state": state,

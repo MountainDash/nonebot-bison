@@ -45,7 +45,7 @@ def test_store_surface_has_no_sqlite_specific_parameters() -> None:
         "check_same_thread",
     }
 
-    for name in ("enqueue", "settle", "parcel_status"):
+    for name in ("enqueue", "settle", "requeue", "parcel_status"):
         method = getattr(Store, name)
         parameters = inspect.signature(method).parameters
         assert not forbidden.intersection(parameters), name

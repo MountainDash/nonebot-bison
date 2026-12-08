@@ -1,7 +1,7 @@
 """Process-local parcel storage for a single event loop, without a database transaction."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from types import MappingProxyType
 from typing import override
@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 import courier.station as station
 
-from ..parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, Parcel, Receipt
+from ..parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, JsonValue, Parcel, Receipt
 from ..store import (
     DeadLetter,
     EnqueueOutcome,
@@ -87,6 +87,10 @@ class _UnknownRoute(StoreError):
     """No resource selector is registered for this address and kind."""
 
 
+class _RequeueRequired(StoreError):
+    """Only a conditional dead-letter write can open a redelivery generation."""
+
+
 def _snapshot(parcel: Parcel) -> Parcel:
     # model_validate(parcel) would trust mutable containers such as receipt.attempts.
     return Parcel.model_validate(parcel.model_dump(warnings="error"))
@@ -108,13 +112,17 @@ class MemoryStore(Store[Parcel]):
         )
         self._state: _State = _State()
 
-    def _select_for_new(self, state: _State, parcel: Parcel) -> station.ResourceSelector | None:
+    def _select_for_new(
+        self, state: _State, parcel: Parcel, *, requeue: bool = False
+    ) -> station.ResourceSelector | None:
         if (existing := state.rows.get(parcel.id)) is not None:
             stored_hash = existing.parcel.waybill.content_hash
             if stored_hash != parcel.waybill.content_hash:
                 raise ParcelConflictError(parcel.id, stored_hash, parcel.waybill.content_hash)
             return None
 
+        if parcel.waybill.retry_of is not None and not requeue:
+            raise _RequeueRequired("admit a redelivery root through requeue")
         select = self._resources.get(station.Route.from_waybill(parcel.waybill))
         if select is None:
             raise _UnknownRoute("unregistered address and kind")
@@ -202,6 +210,10 @@ class MemoryStore(Store[Parcel]):
                 select = self._select_for_new(draft, child)
             except _UnknownRoute:
                 return Failure(kind=ErrorKind.ROUTING, message=f"output {position}: unregistered address and kind")
+            except _RequeueRequired:
+                return Failure(
+                    kind=ErrorKind.PERMANENT, message=f"output {position}: redelivery requires a dead letter"
+                )
             except ParcelConflictError:
                 return Failure(kind=ErrorKind.PERMANENT, message=f"output {position}: conflicting content hash")
             if select is None:
@@ -249,6 +261,47 @@ class MemoryStore(Store[Parcel]):
         draft.write_row(StoredParcel(parent, row.resource), settlement.resource_available_at)
         result = ParcelStatus(receipt.state.status)
         # No suspension or writes to published rows between checking the head and publishing the whole write set.
+        self._state = draft
+        return result
+
+    @override
+    async def requeue(
+        self,
+        dead_id: str,
+        *,
+        new_id: str,
+        requeue_from: str,
+        route: station.Route,
+        payload: JsonValue,
+        now: datetime,
+        metadata: dict[str, JsonValue] | None = None,
+        content_hash: str | None = None,
+        connection: AsyncConnection | None = None,
+    ) -> Parcel:
+        _require_local(connection)
+        letter = self._state.dead_letters.get(dead_id)
+        if letter is None:
+            raise StoreError("requeue requires an existing dead letter")
+        if letter.requeued_to is not None:
+            return self._state.rows[letter.requeued_to].parcel.model_copy(deep=True)
+
+        parcel = letter.repack(
+            new_id=new_id,
+            requeue_from=requeue_from,
+            route=route,
+            payload=payload,
+            metadata=metadata,
+            content_hash=content_hash,
+            now=now,
+        )
+        select = self._select_for_new(self._state, parcel, requeue=True)
+        if select is None:
+            raise StoreError("requeue requires an unused parcel id")
+        resource = _resource_key(select(parcel.model_copy(deep=True)))
+        draft = self._state.fork()
+        draft.write_row(StoredParcel(parcel, resource))
+        draft.dead_letters[dead_id] = replace(letter, requeued_to=parcel.id)
+        result = parcel.model_copy(deep=True)
         self._state = draft
         return result
 

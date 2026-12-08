@@ -1,7 +1,7 @@
 """Instance-owned dependency registration, validation and execution."""
 
 from ._di.binding import BindingBackend, ExactKeyBindingBackend
-from ._di.dispatcher import DependencyDispatcher, PreparedCall
+from ._di.dispatcher import BoundCall, DependencyDispatcher, PreparedCall
 from ._di.errors import (
     DependencyValidationError,
     DIError,
@@ -31,6 +31,7 @@ __all__ = [
     "Binding",
     "BindingBackend",
     "BindingPlan",
+    "BoundCall",
     "DIError",
     "DependencyDispatcher",
     "DependencyKey",

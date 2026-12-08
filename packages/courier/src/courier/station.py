@@ -8,10 +8,19 @@ from typing import NamedTuple, NotRequired, Protocol, Self, TypedDict, Unpack, f
 
 from anyio import to_thread
 
-from .di import DependencyDispatcher, DependencyValidationError, PreparedCall
-from .parcel import Parcel, Waybill
+from .di import BoundCall, DependencyDispatcher, DependencyValidationError, PreparedCall
+from .parcel import ErrorKind, Parcel, Waybill
 
-__all__ = ["InvalidStationOutput", "Output", "Registry", "ResourceSelector", "Route", "Station"]
+__all__ = [
+    "InvalidStationOutput",
+    "Output",
+    "Registry",
+    "ResourceSelector",
+    "Route",
+    "Station",
+    "StationFailure",
+    "collect",
+]
 
 type Output = Parcel | Iterable[Parcel] | AsyncIterable[Parcel] | None
 type ResourceSelector = Callable[[Parcel], str]
@@ -40,6 +49,19 @@ class Route(NamedTuple):
         return cls(address=waybill.address, kind=waybill.kind)
 
 
+@final
+class StationFailure(Exception):
+    """Report a classified failure and whether the external action might already have taken effect."""
+
+    def __init__(self, kind: ErrorKind, *, outcome_unknown: bool, retry_after: timedelta | None = None) -> None:
+        self.kind: ErrorKind = ErrorKind(kind)
+        self.outcome_unknown: bool = outcome_unknown
+        if retry_after is not None and (self.kind is not ErrorKind.TRANSIENT or retry_after < timedelta(0)):
+            raise ValueError("retry_after requires a transient failure and a nonnegative delay")
+        self.retry_after: timedelta | None = retry_after
+        super().__init__(self.kind.value)
+
+
 class InvalidStationOutput(ValueError):
     """A station did not hand off an ordered collection of parcels."""
 
@@ -51,17 +73,25 @@ class Station:
     min_interval: timedelta
     side_effecting: bool
 
+    async def bind(self, parcel: Parcel) -> BoundCall[Output]:
+        return await self._call.bind(parcel)
+
     async def invoke(self, parcel: Parcel) -> tuple[Parcel, ...]:
-        match await self._call(parcel):
-            case None:
-                return ()
-            case Parcel() as child:
-                return (child.model_copy(deep=True),)
-            case AsyncIterable() as batch:
-                return await _snapshot_async_batch(batch)
-            case batch:
-                # Iterating a lazy batch runs station code. Join it before handing off the snapshots.
-                return await to_thread.run_sync(_snapshot_batch, batch, abandon_on_cancel=False)
+        call = await self.bind(parcel)
+        return await collect(await call.invoke())
+
+
+async def collect(output: Output) -> tuple[Parcel, ...]:
+    match output:
+        case None:
+            return ()
+        case Parcel() as child:
+            return (child.model_copy(deep=True),)
+        case AsyncIterable() as batch:
+            return await _snapshot_async_batch(batch)
+        case batch:
+            # Iterating a lazy batch runs station code. Join it before handing off the snapshots.
+            return await to_thread.run_sync(_snapshot_batch, batch, abandon_on_cancel=False)
 
 
 async def _snapshot_async_batch(batch: AsyncIterable[Parcel]) -> tuple[Parcel, ...]:

@@ -10,7 +10,8 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier import Courier
-from courier.parcel import Dead, Delivered, Delivering, Parcel, Receipt
+from courier.events import DeliverySettled, Event, ExecutionRecovered
+from courier.parcel import Dead, Delivered, Delivering, Parcel, Receipt, ReceiptStatus
 from courier.presets.memory_store import MemoryStore
 from courier.station import Registry
 from courier.store import ParcelStatus, Settlement
@@ -55,14 +56,28 @@ async def test_instance_logs_report_only_committed_transport_facts_even_with_a_b
     )
     _ = await store.enqueue(original)
 
+    observed: list[Event] = []
+    other_events: list[Event] = []
+
+    def observe(event: Event) -> None:
+        observed.append(event)
+        raise ValueError(secret)
+
     records = StringIO()
     capture = logger.add(records, serialize=True, filter=lambda r: r["extra"].get("host") == "test-host")
     broken = logger.add(broken_sink, filter=lambda r: r["extra"].get("host") == "test-host", catch=False)
     try:
         service = Courier(
-            store, routes, logger=logger.bind(host="test-host").opt(exception=True), now=lambda: now, automated=False
+            store,
+            routes,
+            logger=logger.bind(host="test-host").opt(exception=True),
+            now=lambda: now,
+            automated=False,
+            observe=observe,
         )
-        other = Courier(MemoryStore({}), Registry(), logger=logger.bind(host="other"), automated=False)
+        other = Courier(
+            MemoryStore({}), Registry(), logger=logger.bind(host="other"), automated=False, observe=other_events.append
+        )
 
         async def step() -> None:
             done = service.subscribe_wakeup()
@@ -79,6 +94,7 @@ async def test_instance_logs_report_only_committed_transport_facts_even_with_a_b
                 with patch.object(store, "begin_attempt", return_value=None):
                     await step()  # The selection no longer qualifies; the store does not say why.
                 await step()  # Store write fails, before a settlement event can be reported.
+                assert observed == [ExecutionRecovered("recovered"), DeliverySettled("recovered", ReceiptStatus.DEAD)]
                 now += timedelta(seconds=5)
                 await step()
                 assert calls == ["recovered", "flaky"]
@@ -91,6 +107,12 @@ async def test_instance_logs_report_only_committed_transport_facts_even_with_a_b
         logger.remove(broken)
         logger.remove(capture)
 
+    assert observed == [
+        ExecutionRecovered("recovered"),
+        DeliverySettled("recovered", ReceiptStatus.DEAD),
+        DeliverySettled("flaky", ReceiptStatus.DELIVERED),
+    ]
+    assert other_events == []
     raw = records.getvalue()
     assert secret not in raw
     rows = [json.loads(line)["record"] for line in raw.splitlines()]
@@ -100,6 +122,7 @@ async def test_instance_logs_report_only_committed_transport_facts_even_with_a_b
     counts = Counter(e["event"] for e in events)
     assert counts["service_ready"] == counts["service_stopped"] == counts["execution_recovered"] == 1
     assert counts["execution_started"] == counts["delivery_settled"] == 2
+    assert counts["observer_failed"] == 3
     decisions = [
         (e["event"], row["level"]["name"], e["parcel_id"], e["resource"])
         for row in rows

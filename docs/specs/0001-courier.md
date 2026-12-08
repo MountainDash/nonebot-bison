@@ -39,6 +39,7 @@ Waybill {
   parent_id   : str | None   # 直接来源，供审计
   root_id     : str          # 后代预算根；新预算根的 root_id 是自己的 id
   retry_of    : str | None   # 人工重投来源的死信包裹
+  requeue_from: str | None   # 创建重投根时宿主选定的接入点
   generation  : int          # 自动重试不增加，人工重投增加
   address     : str          # 当前目的地
   kind        : str          # 不透明标签，词汇归宿主
@@ -236,6 +237,14 @@ pacing 分三类，不得互相覆盖：
 
 成功路径使用资源画像声明的间隔与显式延期；失败路径使用重试公式。统一 jitter 由 courier 施加并受配置夹紧，但任何夹紧都不得违反上游 `Retry-After`。
 
+站点适配器用 `courier.station.StationFailure` 分别声明失败分类和本次外部结果。`outcome_unknown` 是必填关键字，表示本次请求是否有可能已经生效。平台确认拒绝请求并要求等待时，抛出 `StationFailure(ErrorKind.TRANSIENT, outcome_unknown=False, retry_after=timedelta(minutes=2))`。请求发出后等回执超时时，抛出 `StationFailure(ErrorKind.TRANSIENT, outcome_unknown=True) from exc`。等待连接池期间能确认尚未发送时填 `False`。`retry_after` 接受非负时长，只适用于 `TRANSIENT`。worker 将本次结果与历史标记取或。对于已进入的站点，执行期限到达、局部中断或裸超时与断连仍按登记的 `side_effecting` 判断。运输记录只保存安全的错误分类与说明。
+
+`Courier(..., retry_jitter=timedelta(...))` 为包裹的 5s / 30s 退避增加零到配置上限之间的随机时长。默认上限为零。资源的 `Retry-After` 从本次调用结束计时，写入 `resource_available_at`。即使第三次调用耗尽预算，同资源的下一件也须等到该期限。实际到期取包裹与资源期限的较晚者。
+
+`await prepared.bind(parcel)` 按冻结计划为这一次调用解析实参，返回 `BoundCall[T]`。`await call.invoke()` 执行一次，`call.started` 在异步目标获得控制或同步目标取得线程名额、即将调用时置位。等待依赖、等待线程名额以及站点调用共享本次投递的执行期限。普通调用方可直接 `await prepared(parcel)`。
+
+每站 `attempts` 统计站点已经实际调用且提交结算的次数，包括结算为失败的调用。站点体执行前的输入拒绝可以形成零次调用的死信。恢复的等待包裹如果已在该站记满三次，worker 直接结算死信并保留已有失败记录。未分类的异常走系统故障路径，保留执行标记和原预算。
+
 ## 9. 扇出与后代预算
 
 三条硬约束：
@@ -256,9 +265,25 @@ pacing 分三类，不得互相覆盖：
 
 可替换的回收站观察者负责通知或额外投影，不能删除内建耐久记录。观察者失败只记日志和指标，不再生成新死信，也不改变原包裹已经持久化的 `DEAD`。若数据库本身不可用，结算不提交、head 不推进；调度器使用有界本地退避避免热循环并主动告警。
 
-**人工操作叫重投，不叫复活：** 原包裹与原死信保持不变。重投通过条件更新把原死信标记为 `requeued_to`，同时创建一个 `retry_of = 原包裹 id`、`generation + 1`、`root_id = 新包裹 id` 的新包裹；新根使新代预算真正独立，`retry_of` 保留完整血缘。重复请求返回同一个新包裹，原死信不能再次重投。
+**人工重投为一条死信创建一个新预算根。** 原包裹保留 `DEAD` 和死亡时的凭据。死信的 `stage` 取自死亡面单的站点路由，`outcome_unknown` 保留该代曾有过不可知结果的事实。成功重投只在原死信上补记去向 `requeued_to`。
 
-重投不是机械复制原地址。bison 根据死亡阶段、必要快照和当前有效计划选择 `requeue_from = fetch | parse | render | send`，再创建对应地址的新 Parcel；规则见 [bison §8](./0002-bison.md)。只有继续复用原 artifact 的 send 重投才在重投事务中复制 artifact_ref，退回 render 的路径按正常文件发布协议后建引用。
+宿主在重投时传入确定性新 ID、接入点 `requeue_from`、目标站点路由和该阶段所需的载荷，可按需附上 metadata 和业务摘要。例如从发送退回渲染时可写：
+
+```python
+from courier.station import Route
+
+successor = await courier.requeue(
+    dead_id, new_id="report:42:g1", requeue_from="render", route=Route("render:basic", "report"), payload=report
+)
+```
+
+Store 先读取原死信。已有 `requeued_to` 时直接返回该后继包裹的当前快照，即使另一个请求选择了不同接入点。首次重投才调用 `DeadLetter.repack(*, new_id, requeue_from, route, payload, now, metadata=None, content_hash=None)` 构造候选包裹。原死信提供血缘，`retry_of` 指向原包裹，`generation` 加一。新根的 `root_id` 等于新 ID，`parent_id` 留空，创建时间取 `now`，凭据从 `waiting`、空路线、零次尝试开始。
+
+`repack` 是纯构造。Store 负责检查新 ID 未被占用（包括同 ID 同摘要的情况），按新包裹选择并冻结资源，在一次条件写入中登记原死信去向并将新根入队。并发重投以首先提交的后继为准。路由、选择器或写入失败时，死信仍可重投。
+
+`retry_of` 标识新代根。新建带 `retry_of` 的包裹须经 `requeue`。普通入队与站点输出仍按同 ID 同摘要规则处理已存在包裹的重放。`courier.requeue` 在独立提交后唤醒调度器。业务需与重投共享事务时，宿主用相同的重投字段调用 `store.requeue` 并显式传入 `now=now, connection=conn`，使用返回的实际新代更新业务引用，提交后调用 `courier.wake()`。
+
+bison 根据死亡阶段、必要快照和当前有效计划选择 `requeue_from = fetch | parse | render | send`，规则见 [bison §8](./0002-bison.md)。只有继续复用原 artifact 的 send 重投才在重投事务中复制 artifact_ref，退回 render 的路径按正常文件发布协议后建引用。
 
 ## 11. 存储与事务组合
 
@@ -305,6 +330,8 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 `resource` 必须是不透明标识。bison 在出口重新脱敏，不能把这里的 `config` 自动等同于可公开配置。
 
 `Courier(..., logger=...)` 只使用调用方提供的 Loguru logger，保留其绑定上下文。运输事件另带 `component=courier` 和事件名：就绪/停止、中断恢复、入队及执行开始、结算和故障。`delivery_settled.status` 来自 Store 的实际返回值，不把已拒绝的输出记成成功，不把写入故障记成死信。日志的过滤、输出和生命周期归调用方；日志失败不触发业务重试，也不取代存储事实。
+
+宿主可在构造时传 `observe: Callable[[Event], None]`，从 `courier.events` 导入 `Event`、`ExecutionRecovered` 和 `DeliverySettled`。恢复提交后每个恢复的包裹触发一次 `ExecutionRecovered(parcel_id)`。worker 结算提交后触发 `DeliverySettled(parcel_id, status)`，包含重试的 `DELIVERING` 和输出被拒的 `DEAD`。观察器在服务任务中同步执行，应快速返回。异常记录为 `observer_failed`，后续投递继续。宿主直接调用 Store 并持有外部事务时，由宿主在自身提交成功后通知观察器。
 
 排查一次已派发的投递时，`selection_not_started`（DEBUG）表示 Store 复核后未开始执行，不推断是暂停、换了 head 还是尚未到期。`settlement_retry_started`（DEBUG）表示 worker 正在重试已有写集，不是再次调用站点，也不代表结算已经成功。
 

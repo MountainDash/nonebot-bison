@@ -67,7 +67,7 @@ async def test_three_transient_calls_use_separate_parcel_and_resource_deadlines(
     async with _running(courier):
         _ = await courier.post(first)
         _ = await courier.post(_parcel("x:2"))
-        with patch("courier.runtime.random", return_value=draw):
+        with patch("courier._delivery.random", return_value=draw):
             for call, (backoff, limit) in enumerate(((5, 1), (30, 90)), start=1):
                 await _step(courier)
                 receipt = (await store.read(first.id)).parcel.receipt

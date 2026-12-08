@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Protocol, Self, final
+from typing import Final, Protocol, Self, final
 
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -17,7 +17,10 @@ import courier.station as station
 
 from .parcel import Failure, JsonValue, Parcel, ReceiptStatus, Waybill
 
+DEFAULT_DESCENDANT_LIMIT: Final = 1000
+
 __all__ = [
+    "DEFAULT_DESCENDANT_LIMIT",
     "DeadLetter",
     "EnqueueOutcome",
     "Lane",
@@ -176,6 +179,8 @@ class Settlement[ParcelT]:
 
 class Store[ParcelT](Protocol):
     """Persistence boundary for enqueueing, unified settlement, and status reconciliation.
+
+    Backends use DEFAULT_DESCENDANT_LIMIT per root unless the host supplies an explicit limit.
 
     A database store owns the transaction when ``connection`` is omitted. When a
     connection is supplied, only the caller may commit or roll back. A backend that

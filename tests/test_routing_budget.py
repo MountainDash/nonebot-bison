@@ -5,10 +5,10 @@ import pytest
 from courier.parcel import Dead, Delivered, ErrorKind, Parcel, Receipt
 from courier.presets.memory_store import MemoryStore
 from courier.station import Route
-from courier.store import Settlement
+from courier.store import DEFAULT_DESCENDANT_LIMIT, ParcelStatus, ReceiptStatus, Settlement, Store
 
 
-def _store(limit: int = 1000) -> MemoryStore:
+def _store(limit: int = DEFAULT_DESCENDANT_LIMIT) -> MemoryStore:
     return MemoryStore({Route(addr, "k"): lambda p: p.waybill.address for addr in "ABCD"}, descendant_limit=limit)
 
 
@@ -91,3 +91,24 @@ async def test_default_budget_accepts_two_hundred_two_hop_subscriptions() -> Non
         send = _child(admitted, "C", "send")
         await _handoff(store, admitted, send)
         assert (await store.read(send.id)).parcel.receipt.route == ("A", "B")
+
+
+@pytest.fixture
+def default_store() -> Store[Parcel]:
+    return MemoryStore({Route(addr, "k"): lambda p: p.waybill.address for addr in "ABC"})
+
+
+async def test_default_store_budget_boundary(default_store: Store[Parcel]) -> None:
+    root = _root()
+    _ = await default_store.enqueue(root)
+    children = tuple(_child(root, "B", str(i)) for i in range(DEFAULT_DESCENDANT_LIMIT))
+    delivered = Receipt(state=Delivered())
+    assert await default_store.settle(
+        Settlement(root.model_copy(update={"receipt": delivered}), children)
+    ) == ParcelStatus(ReceiptStatus.DELIVERED)
+    first = children[0]
+    extra = _child(first, "C", "over-limit")
+    assert await default_store.settle(
+        Settlement(first.model_copy(update={"receipt": delivered}), (extra,))
+    ) == ParcelStatus(ReceiptStatus.DEAD)
+    assert await default_store.parcel_status([extra.id]) == {extra.id: None}

@@ -12,6 +12,7 @@ import courier.station as station
 
 from ..parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, JsonValue, Parcel, Receipt
 from ..store import (
+    DEFAULT_DESCENDANT_LIMIT,
     DeadLetter,
     EnqueueOutcome,
     Lane,
@@ -115,7 +116,10 @@ class MemoryStore(Store[Parcel]):
     """Each (address, kind) selects an opaque resource identity, never credential material."""
 
     def __init__(
-        self, resources: Mapping[station.Route, station.ResourceSelector], *, descendant_limit: int = 1000
+        self,
+        resources: Mapping[station.Route, station.ResourceSelector],
+        *,
+        descendant_limit: int = DEFAULT_DESCENDANT_LIMIT,
     ) -> None:
         if type(descendant_limit) is not int or descendant_limit < 0:
             raise ValueError("descendant_limit must be a nonnegative integer")

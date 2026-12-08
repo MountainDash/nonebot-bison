@@ -129,17 +129,16 @@ async def test_new_generation_gets_its_own_resource_while_the_dead_parcel_stays_
         metadata={"credential_id": "old"},
         receipt=Receipt(state=Dead()),
     )
-    new = Parcel.new(
-        id="g1",
-        address="fetch",
-        kind="poll",
+    assert await store.enqueue(old) is EnqueueOutcome.ENQUEUED
+    new = await store.requeue(
+        old.id,
+        new_id="g1",
+        requeue_from="fetch",
+        route=Route("fetch", "poll"),
         payload="same",
         metadata={"credential_id": "rotated"},
-        retry_of=old.id,
-        generation=1,
+        now=old.waybill.created_at,
     )
-    assert await store.enqueue(old) is EnqueueOutcome.ENQUEUED
-    assert await store.enqueue(new) is EnqueueOutcome.ENQUEUED
     assert old.waybill.content_hash == new.waybill.content_hash
     assert await store.read(old.id) == StoredParcel(old, "host#old")
     assert await store.read(new.id) == StoredParcel(new, "host#rotated")

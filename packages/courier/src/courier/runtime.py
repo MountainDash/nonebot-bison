@@ -17,7 +17,7 @@ import courier.station as station
 from .di import BoundCall, MissingCurrentParcelError, ParcelInputError
 from .events import DeliverySettled, Event, ExecutionRecovered, Observer
 from .log import Logger, TransportLog
-from .parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel
+from .parcel import Dead, Delivered, Delivering, ErrorKind, Failure, JsonValue, Parcel
 from .store import EnqueueOutcome, Settlement, Store, WaitingHead
 
 __all__ = ["Courier"]
@@ -157,6 +157,33 @@ class Courier:
             "admission_finished", parcel_id=parcel.id, root_id=parcel.waybill.root_id, outcome=outcome.value
         )
         return outcome
+
+    async def requeue(
+        self,
+        dead_id: str,
+        *,
+        new_id: str,
+        requeue_from: str,
+        route: station.Route,
+        payload: JsonValue,
+        metadata: dict[str, JsonValue] | None = None,
+        content_hash: str | None = None,
+    ) -> Parcel:
+        """Return the dead letter's committed successor and wake the scheduler."""
+        if self._assignments is None:
+            raise RuntimeError("Courier is not ready")
+        successor = await self._store.requeue(
+            dead_id,
+            new_id=new_id,
+            requeue_from=requeue_from,
+            route=route,
+            payload=payload,
+            metadata=metadata,
+            content_hash=content_hash,
+            now=self._now(),
+        )
+        self.wake()
+        return successor
 
     async def _heads(self) -> list[WaitingHead]:
         heads: list[WaitingHead] = []

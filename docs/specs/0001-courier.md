@@ -39,6 +39,7 @@ Waybill {
   parent_id   : str | None   # 直接来源，供审计
   root_id     : str          # 后代预算根；新预算根的 root_id 是自己的 id
   retry_of    : str | None   # 人工重投来源的死信包裹
+  requeue_from: str | None   # 创建重投根时宿主选定的接入点
   generation  : int          # 自动重试不增加，人工重投增加
   address     : str          # 当前目的地
   kind        : str          # 不透明标签，词汇归宿主
@@ -264,9 +265,25 @@ pacing 分三类，不得互相覆盖：
 
 可替换的回收站观察者负责通知或额外投影，不能删除内建耐久记录。观察者失败只记日志和指标，不再生成新死信，也不改变原包裹已经持久化的 `DEAD`。若数据库本身不可用，结算不提交、head 不推进；调度器使用有界本地退避避免热循环并主动告警。
 
-**人工操作叫重投，不叫复活：** 原包裹与原死信保持不变。重投通过条件更新把原死信标记为 `requeued_to`，同时创建一个 `retry_of = 原包裹 id`、`generation + 1`、`root_id = 新包裹 id` 的新包裹；新根使新代预算真正独立，`retry_of` 保留完整血缘。重复请求返回同一个新包裹，原死信不能再次重投。
+**人工重投为一条死信创建一个新预算根。** 原包裹保留 `DEAD` 和死亡时的凭据。死信的 `stage` 取自死亡面单的站点路由，`outcome_unknown` 保留该代曾有过不可知结果的事实。成功重投只在原死信上补记去向 `requeued_to`。
 
-重投不是机械复制原地址。bison 根据死亡阶段、必要快照和当前有效计划选择 `requeue_from = fetch | parse | render | send`，再创建对应地址的新 Parcel；规则见 [bison §8](./0002-bison.md)。只有继续复用原 artifact 的 send 重投才在重投事务中复制 artifact_ref，退回 render 的路径按正常文件发布协议后建引用。
+宿主在重投时传入确定性新 ID、接入点 `requeue_from`、目标站点路由和该阶段所需的载荷，可按需附上 metadata 和业务摘要。例如从发送退回渲染时可写：
+
+```python
+from courier.station import Route
+
+successor = await courier.requeue(
+    dead_id, new_id="report:42:g1", requeue_from="render", route=Route("render:basic", "report"), payload=report
+)
+```
+
+Store 先读取原死信。已有 `requeued_to` 时直接返回该后继包裹的当前快照，即使另一个请求选择了不同接入点。首次重投才调用 `DeadLetter.repack(*, new_id, requeue_from, route, payload, now, metadata=None, content_hash=None)` 构造候选包裹。原死信提供血缘，`retry_of` 指向原包裹，`generation` 加一。新根的 `root_id` 等于新 ID，`parent_id` 留空，创建时间取 `now`，凭据从 `waiting`、空路线、零次尝试开始。
+
+`repack` 是纯构造。Store 负责检查新 ID 未被占用（包括同 ID 同摘要的情况），按新包裹选择并冻结资源，在一次条件写入中登记原死信去向并将新根入队。并发重投以首先提交的后继为准。路由、选择器或写入失败时，死信仍可重投。
+
+`retry_of` 标识新代根。新建带 `retry_of` 的包裹须经 `requeue`。普通入队与站点输出仍按同 ID 同摘要规则处理已存在包裹的重放。`courier.requeue` 在独立提交后唤醒调度器。业务需与重投共享事务时，宿主用相同的重投字段调用 `store.requeue` 并显式传入 `now=now, connection=conn`，使用返回的实际新代更新业务引用，提交后调用 `courier.wake()`。
+
+bison 根据死亡阶段、必要快照和当前有效计划选择 `requeue_from = fetch | parse | render | send`，规则见 [bison §8](./0002-bison.md)。只有继续复用原 artifact 的 send 重投才在重投事务中复制 artifact_ref，退回 render 的路径按正常文件发布协议后建引用。
 
 ## 11. 存储与事务组合
 

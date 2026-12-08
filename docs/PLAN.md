@@ -74,6 +74,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 9 | 为可重入扇出实现有序 `post_many`、稳定派生 ID、原子去重与逐输出业务校验 | 8 |
 | 10 | 为限制乘性路由实现可重设预算根、原子额度预留、直接与间接循环检测 | 9 |
 | 11 | 为安全停止实现 `close()` 状态机、closing 拒绝 `post()` 与 cancel-and-await | 10 |
+| 11b | 为让后续后端与组件接入遵守同一替换纪律，在 `AGENTS.md` 记录组合、宿主注入与可替换性的工作方式 | 11 |
 | **M2 — SQLite 持久化与恢复** | | |
 | 12 | 为持久化全部状态建立含 `resource_available_at` 的 parcels / lanes / dead_letters / 版本表、索引与手写 DDL | 11 |
 | 13 | 为保持内存语义实现 SQLAlchemy Core Store 与统一事务 `settle` | 12 |

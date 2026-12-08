@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from random import random
-from typing import final
+from typing import Literal, final
 
 import anyio
 from anyio.abc import TaskGroup, TaskStatus
@@ -44,11 +44,14 @@ class Courier:
         observe: Observer | None = None,
         now: Callable[[], datetime] = _utcnow,
         delivery_timeout: float = 30,
+        drain_timeout: float = 10,
         automated: bool = True,
         retry_jitter: timedelta = _ZERO,
     ) -> None:
         if not isfinite(delivery_timeout) or delivery_timeout <= 0:
             raise ValueError("delivery_timeout must be finite and positive")
+        if not isfinite(drain_timeout) or drain_timeout < 0:
+            raise ValueError("drain_timeout must be finite and nonnegative")
         if retry_jitter < _ZERO:
             raise ValueError("retry_jitter must be nonnegative")
         self._retry_jitter = retry_jitter
@@ -59,7 +62,10 @@ class Courier:
         self._clock = now
         self._timeout = delivery_timeout
         self._automated = automated
-        self._started = False
+        self._drain_timeout = drain_timeout
+        self._state: Literal["new", "starting", "running", "closing", "closed"] = "new"
+        self._stopped = anyio.Event()
+        self._lifetime: anyio.CancelScope | None = None
         self._assignments: MemoryObjectSendStream[WaitingHead] | None = None
         self._busy = False
         self._last_resource: str | None = None
@@ -81,9 +87,9 @@ class Courier:
         return value
 
     async def start(self, host_tg: TaskGroup) -> None:
-        if self._started:
+        if self._state != "new":
             raise RuntimeError("Courier already started")
-        self._started = True
+        self._state = "starting"
         try:
             side_effecting_by_route = self._registry.freeze()
             _ = self._now()
@@ -91,17 +97,43 @@ class Courier:
         except Exception as error:
             self._log.error("startup_failed", error_type=type(error).__name__)
             raise
+        finally:
+            if self._lifetime is None:
+                self._state = "closed"
+                self._stopped.set()
+
+    async def close(self) -> None:
+        """Stop accepting work, drain the active delivery and join the service in its own scope."""
+        if self._state == "new":
+            self._state = "closed"
+            self._stopped.set()
+        elif self._state not in ("closing", "closed"):
+            self._state = "closing"
+            self.wake()
+            if self._lifetime is not None:
+                if self._busy:
+                    self._lifetime.deadline = anyio.current_time() + self._drain_timeout
+                else:
+                    self._lifetime.cancel()
+        await self._stopped.wait()
 
     async def _run(
         self, side_effecting_by_route: Mapping[station.Route, bool], *, task_status: TaskStatus[None]
     ) -> None:
-        for parcel_id in await self._store.recover_interrupted(side_effecting_by_route):
-            self._log.info("execution_recovered", parcel_id=parcel_id)
-            self._notify(ExecutionRecovered(parcel_id))
         try:
-            await self._serve(task_status)
+            with anyio.CancelScope() as lifetime:
+                self._lifetime = lifetime
+                if self._state == "closing":
+                    raise RuntimeError("Courier closed during startup")
+                for parcel_id in await self._store.recover_interrupted(side_effecting_by_route):
+                    self._log.info("execution_recovered", parcel_id=parcel_id)
+                    self._notify(ExecutionRecovered(parcel_id))
+                await self._serve(task_status)
         finally:
+            self._state = "closed"
+            self._lifetime = None
             self._log.info("service_stopped")
+            self._stopped.set()
 
     async def _serve(self, task_status: TaskStatus[None]) -> None:
         send, receive = anyio.create_memory_object_stream[WaitingHead](1)
@@ -110,6 +142,8 @@ class Courier:
             try:
                 # This task drives the standalone scheduler; only its worker child runs stations.
                 while True:
+                    if self._state == "closing":
+                        await anyio.sleep_forever()
                     wait = self.subscribe_wakeup()
                     try:
                         heads = await self._heads() if self._automated and not self._busy else []
@@ -120,6 +154,7 @@ class Courier:
                         await anyio.sleep(_SYSTEM_BACKOFF)
                         continue
                     if self._assignments is None:
+                        self._state = "running"
                         self._assignments = send
                         self._log.info("service_ready", automated=self._automated)
                         task_status.started()
@@ -145,7 +180,7 @@ class Courier:
 
     async def post(self, parcel: Parcel) -> EnqueueOutcome:
         """Pass this bound method to producers; a relay returns its children for atomic settlement instead."""
-        if self._assignments is None:
+        if self._state != "running":
             raise RuntimeError("Courier is not ready")
         try:
             outcome = await self._store.enqueue(parcel)
@@ -160,7 +195,7 @@ class Courier:
 
     async def post_many(self, parcels: tuple[Parcel, ...]) -> tuple[EnqueueOutcome, ...]:
         """Admit an independent ordered batch. Relay outputs belong to the parent settlement."""
-        if self._assignments is None:
+        if self._state != "running":
             raise RuntimeError("Courier is not ready")
         outcomes = await self._store.enqueue_many(parcels)
         if EnqueueOutcome.ENQUEUED in outcomes:
@@ -179,7 +214,7 @@ class Courier:
         content_hash: str | None = None,
     ) -> Parcel:
         """Return the dead letter's committed successor and wake the scheduler."""
-        if self._assignments is None:
+        if self._state != "running":
             raise RuntimeError("Courier is not ready")
         successor = await self._store.requeue(
             dead_id,
@@ -213,21 +248,22 @@ class Courier:
 
     async def next_due_at(self) -> datetime | None:
         """The earliest eligible head, or no work while the worker is occupied."""
-        if self._assignments is None or self._busy:
+        if self._state != "running" or self._busy:
             return None
-        return self._earliest(await self._heads())
+        heads = await self._heads()
+        return self._earliest(heads) if self._state == "running" else None
 
     async def dispatch_one(self) -> bool:
         """Offer at most one due head to the worker without waiting for its station."""
         send = self._assignments
-        if send is None:
+        if self._state != "running" or send is None:
             raise RuntimeError("Courier is not ready")
         if self._busy:
             return False
         return self._offer(send, await self._heads())
 
     def _offer(self, send: MemoryObjectSendStream[WaitingHead], heads: list[WaitingHead]) -> bool:
-        if self._busy or self._assignments is not send:
+        if self._state != "running" or self._busy or self._assignments is not send:
             return False
         now = self._now()
         due = [head for head in heads if head.due_at is None or head.due_at <= now]
@@ -246,6 +282,8 @@ class Courier:
             resource = head.resource
             operation = "begin_attempt"
             try:
+                if self._state == "closing":
+                    continue
                 pending = self._unsettled.get(resource)
                 if pending is None:
                     parcel = await self._store.begin_attempt(head.parcel_id, now=self._now())
@@ -267,6 +305,7 @@ class Courier:
                         root_id=pending.parcel.waybill.root_id,
                         resource=resource,
                     )
+                await checkpoint_if_cancelled()
                 operation = "settle"
                 try:
                     result = await self._store.settle(pending)
@@ -290,6 +329,8 @@ class Courier:
             finally:
                 self._busy = False
                 self.wake()
+                if self._state == "closing" and self._lifetime is not None:
+                    self._lifetime.cancel()
 
     async def _execute(self, parcel: Parcel) -> Settlement[Parcel]:
         address = parcel.waybill.address

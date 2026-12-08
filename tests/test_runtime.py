@@ -423,7 +423,7 @@ async def test_uncommitted_settlement_is_retried_without_another_side_effect_or_
     clock = _Clock()
     refused = anyio.Event()
     calls: list[str] = []
-    child = _parcel("child")
+    child = _parcel("child", address="next")
 
     class FailOnce(MemoryStore):
         @override
@@ -441,6 +441,7 @@ async def test_uncommitted_settlement_is_retried_without_another_side_effect_or_
 
     routes = Registry()
     routes.register("send", station, kind="post", channel="dest", resource=lambda p: p.id, side_effecting=True)
+    routes.register("next", station, kind="post", channel="dest", resource=lambda p: p.id)
     store = FailOnce(routes.resources)
     courier = Courier(store, routes, logger=logger, now=clock, automated=False)
     async with _host() as host:

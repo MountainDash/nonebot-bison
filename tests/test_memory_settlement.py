@@ -42,7 +42,9 @@ async def test_settlement_publishes_parent_with_ordered_children_but_never_rewri
     )
     assert (await store.read(parent.id)).parcel == updated
     assert (await store.read(children[0].id)).parcel == children[0]
-    assert (await store.read(children[1].id)).parcel == children[1]
+    admitted = (await store.read(children[1].id)).parcel
+    assert admitted.waybill.parent_id == parent.id and admitted.waybill.root_id == parent.waybill.root_id
+    assert admitted.payload == children[1].payload and admitted.receipt.route == ("relay",)
     for resource, head in [("source", follower.id), ("out", children[0].id)]:
         lane = await store.lane(resource)
         assert lane is not None and lane.head == head
@@ -118,7 +120,7 @@ async def test_seventh_output_conflicts_with_stored_parcel_and_rejects_the_entir
 
 
 def _invalid_child() -> Parcel:
-    child = _parcel("child")
+    child = _parcel("child", address="send", kind="report")
     child.receipt.attempts["relay"] = -1
     return child
 
@@ -127,7 +129,10 @@ def _invalid_child() -> Parcel:
     ("outputs", "kind"),
     [
         pytest.param(
-            (_parcel("child"), Parcel.new(id="child", address="relay", kind="post", payload="different")),
+            (
+                _parcel("child", address="send", kind="report"),
+                Parcel.new(id="child", address="send", kind="report", payload="different"),
+            ),
             ErrorKind.PERMANENT,
             id="batch-conflict",
         ),

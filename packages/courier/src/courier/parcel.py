@@ -190,6 +190,7 @@ class Parcel(_WireModel):
         kind: str,
         variant: str,
         payload: JsonValue,
+        new_root: bool = False,
         metadata: dict[str, JsonValue] | None = None,
         content_hash: str | None = None,
     ) -> Parcel:
@@ -204,7 +205,7 @@ class Parcel(_WireModel):
             metadata=metadata,
             content_hash=content_hash,
             parent_id=self.id,
-            root_id=self.waybill.root_id,
+            root_id=None if new_root else self.waybill.root_id,
             generation=self.waybill.generation,
             receipt=Receipt(route=self.receipt.route),
         )

@@ -12,6 +12,7 @@ import courier.station as station
 
 from ..parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, JsonValue, Parcel, Receipt
 from ..store import (
+    DEFAULT_DESCENDANT_LIMIT,
     DeadLetter,
     EnqueueOutcome,
     Lane,
@@ -39,9 +40,18 @@ class _State:
     lanes: dict[str, Lane] = field(default_factory=dict)
     dead_letters: dict[str, DeadLetter] = field(default_factory=dict)
 
+    descendants: dict[str, int] = field(default_factory=dict)
+
+    def reserve(self, root_id: str, limit: int) -> bool:
+        used = self.descendants.get(root_id, 0)
+        if used >= limit:
+            return False
+        self.descendants[root_id] = used + 1
+        return True
+
     def fork(self) -> _State:
         # Writers replace rows; no writer mutates containers inside an already published receipt or parcel.
-        return _State(self.rows.copy(), self.lanes.copy(), self.dead_letters.copy())
+        return _State(self.rows.copy(), self.lanes.copy(), self.dead_letters.copy(), self.descendants.copy())
 
     def write_row(self, row: StoredParcel, resource_available_at: datetime | None = None) -> None:
         parcel = row.parcel
@@ -105,7 +115,15 @@ def _resource_key(value: object) -> str:
 class MemoryStore(Store[Parcel]):
     """Each (address, kind) selects an opaque resource identity, never credential material."""
 
-    def __init__(self, resources: Mapping[station.Route, station.ResourceSelector]) -> None:
+    def __init__(
+        self,
+        resources: Mapping[station.Route, station.ResourceSelector],
+        *,
+        descendant_limit: int = DEFAULT_DESCENDANT_LIMIT,
+    ) -> None:
+        if type(descendant_limit) is not int or descendant_limit < 0:
+            raise ValueError("descendant_limit must be a nonnegative integer")
+        self._descendant_limit: int = descendant_limit
         # A registry supplies a live read-only view as stations are added; ordinary caller maps are snapshots.
         self._resources: Mapping[station.Route, station.ResourceSelector] = (
             resources if isinstance(resources, MappingProxyType) else dict(resources)
@@ -147,6 +165,10 @@ class MemoryStore(Store[Parcel]):
             if select is None:
                 outcomes.append(EnqueueOutcome.ALREADY_EXISTS)
             else:
+                if parcel.waybill.root_id != parcel.id and not draft.reserve(
+                    parcel.waybill.root_id, self._descendant_limit
+                ):
+                    raise StoreError("descendant budget exhausted")
                 snapshot = _snapshot(parcel)
                 draft.write_row(StoredParcel(snapshot, _resource_key(select(parcel))))
                 outcomes.append(EnqueueOutcome.ENQUEUED)
@@ -218,7 +240,10 @@ class MemoryStore(Store[Parcel]):
         self._state = draft
         return restored_ids
 
-    def _stage_outputs(self, draft: _State, produced: tuple[Parcel, ...]) -> Failure | None:
+    def _stage_outputs(self, draft: _State, parent: Parcel, produced: tuple[Parcel, ...]) -> Failure | None:
+        route = parent.receipt.route
+        if not route or route[-1] != parent.waybill.address:
+            route = (*route, parent.waybill.address)
         for position, child in enumerate(produced, 1):
             try:
                 select = self._select_for_new(draft, child)
@@ -230,6 +255,8 @@ class MemoryStore(Store[Parcel]):
                 )
             except ParcelConflictError:
                 return Failure(kind=ErrorKind.PERMANENT, message=f"output {position}: conflicting content hash")
+            if child.waybill.address in route:
+                return Failure(kind=ErrorKind.ROUTING, message=f"output {position}: address already visited")
             if select is None:
                 continue
             try:
@@ -237,8 +264,22 @@ class MemoryStore(Store[Parcel]):
             except ValueError:
                 # Wire validation and serialization errors may contain payload values; don't copy them to a dead letter.
                 return Failure(kind=ErrorKind.PERMANENT, message=f"output {position}: invalid parcel data")
+            waybill = snapshot.waybill
+            if waybill.parent_id not in (None, parent.id) or waybill.root_id not in (child.id, parent.waybill.root_id):
+                return Failure(kind=ErrorKind.ROUTING, message=f"output {position}: inconsistent lineage")
+            if not draft.reserve(parent.waybill.root_id, self._descendant_limit):
+                return Failure(
+                    kind=ErrorKind.FANOUT_EXCEEDED, message=f"output {position}: descendant budget exhausted"
+                )
+            root_id = waybill.root_id if waybill.parent_id is not None else parent.waybill.root_id
+            waybill = waybill.model_copy(
+                update={"parent_id": parent.id, "root_id": root_id, "generation": parent.waybill.generation}
+            )
+            snapshot = snapshot.model_copy(
+                update={"waybill": waybill, "receipt": snapshot.receipt.model_copy(update={"route": route})}
+            )
             # Selector and storage exceptions escape; neither is evidence of a bad output.
-            draft.write_row(StoredParcel(snapshot, _resource_key(select(child))))
+            draft.write_row(StoredParcel(snapshot, _resource_key(select(snapshot.model_copy(deep=True)))))
         return None
 
     @override
@@ -268,7 +309,7 @@ class MemoryStore(Store[Parcel]):
             raise StoreError("cannot cancel or drop an executing parcel or one with an unknown outcome")
 
         draft = self._state.fork()
-        if (rejection := self._stage_outputs(draft, settlement.produced)) is not None:
+        if (rejection := self._stage_outputs(draft, original, settlement.produced)) is not None:
             draft = self._state.fork()  # Discard every staged child, including its lane projection.
             receipt = receipt.model_copy(update={"state": Dead(), "last_failure": rejection})
         parent = original.model_copy(update={"receipt": receipt})

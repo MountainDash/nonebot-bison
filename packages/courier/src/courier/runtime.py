@@ -158,6 +158,15 @@ class Courier:
         )
         return outcome
 
+    async def post_many(self, parcels: tuple[Parcel, ...]) -> tuple[EnqueueOutcome, ...]:
+        """Admit an independent ordered batch. Relay outputs belong to the parent settlement."""
+        if self._assignments is None:
+            raise RuntimeError("Courier is not ready")
+        outcomes = await self._store.enqueue_many(parcels)
+        if EnqueueOutcome.ENQUEUED in outcomes:
+            self.wake()
+        return outcomes
+
     async def requeue(
         self,
         dead_id: str,

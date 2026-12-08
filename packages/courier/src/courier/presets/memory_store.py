@@ -130,15 +130,29 @@ class MemoryStore(Store[Parcel]):
 
     @override
     async def enqueue(self, parcel: Parcel, *, connection: AsyncConnection | None = None) -> EnqueueOutcome:
+        (outcome,) = await self.enqueue_many((parcel,), connection=connection)
+        return outcome
+
+    @override
+    async def enqueue_many(
+        self, parcels: tuple[Parcel, ...], *, connection: AsyncConnection | None = None
+    ) -> tuple[EnqueueOutcome, ...]:
         _require_local(connection)
-        select = self._select_for_new(self._state, parcel)
-        if select is None:
-            return EnqueueOutcome.ALREADY_EXISTS
+        if type(parcels) is not tuple:
+            raise TypeError("parcels must be a tuple in admission order")
         draft = self._state.fork()
-        snapshot = _snapshot(parcel)
-        draft.write_row(StoredParcel(snapshot, _resource_key(select(parcel))))
+        outcomes: list[EnqueueOutcome] = []
+        for parcel in parcels:
+            select = self._select_for_new(draft, parcel)
+            if select is None:
+                outcomes.append(EnqueueOutcome.ALREADY_EXISTS)
+            else:
+                snapshot = _snapshot(parcel)
+                draft.write_row(StoredParcel(snapshot, _resource_key(select(parcel))))
+                outcomes.append(EnqueueOutcome.ENQUEUED)
+        result = tuple(outcomes)
         self._state = draft
-        return EnqueueOutcome.ENQUEUED
+        return result
 
     @override
     async def waiting_heads(self) -> tuple[WaitingHead, ...]:

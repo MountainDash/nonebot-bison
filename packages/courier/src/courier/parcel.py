@@ -39,6 +39,7 @@ __all__ = [
 ]
 
 type _NonEmptyStr = Annotated[str, Field(min_length=1)]
+_VARIANT: TypeAdapter[str] = TypeAdapter(_NonEmptyStr)
 
 
 class _WireModel(BaseModel):
@@ -181,6 +182,32 @@ class Parcel(_WireModel):
     payload: JsonValue
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
     receipt: Receipt = Field(default_factory=Receipt)
+
+    def derive(
+        self,
+        *,
+        address: str,
+        kind: str,
+        variant: str,
+        payload: JsonValue,
+        metadata: dict[str, JsonValue] | None = None,
+        content_hash: str | None = None,
+    ) -> Parcel:
+        """Use a stable business variant for each output. Reordering siblings preserves their identities."""
+        variant = _VARIANT.validate_python(variant, strict=True)
+        key = json.dumps([self.id, address, variant], ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        return Parcel.new(
+            id=f"child:v1:{hashlib.sha256(key).hexdigest()}",
+            address=address,
+            kind=kind,
+            payload=payload,
+            metadata=metadata,
+            content_hash=content_hash,
+            parent_id=self.id,
+            root_id=self.waybill.root_id,
+            generation=self.waybill.generation,
+            receipt=Receipt(route=self.receipt.route),
+        )
 
     @overload
     @classmethod

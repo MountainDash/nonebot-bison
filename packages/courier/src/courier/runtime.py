@@ -14,6 +14,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 import courier.station as station
 
 from .di import MissingCurrentParcelError, ParcelInputError
+from .events import DeliverySettled, Event, ExecutionRecovered, Observer
 from .log import Logger, TransportLog
 from .parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel
 from .store import EnqueueOutcome, Settlement, Store, WaitingHead
@@ -38,6 +39,7 @@ class Courier:
         registry: station.Registry,
         *,
         logger: Logger,
+        observe: Observer | None = None,
         now: Callable[[], datetime] = _utcnow,
         delivery_timeout: float = 30,
         automated: bool = True,
@@ -47,6 +49,7 @@ class Courier:
         self._store = store
         self._registry = registry
         self._log = TransportLog(logger)
+        self._observe = observe
         self._clock = now
         self._timeout = delivery_timeout
         self._automated = automated
@@ -57,6 +60,13 @@ class Courier:
         self._changed = anyio.Event()
         self._backoff: dict[str, datetime] = {}
         self._unsettled: dict[str, Settlement[Parcel]] = {}
+
+    def _notify(self, event: Event) -> None:
+        if self._observe is not None:
+            try:
+                self._observe(event)
+            except (Exception, anyio.get_cancelled_exc_class()) as error:
+                self._log.error("observer_failed", observed_event=type(event).__name__, error_type=type(error).__name__)
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -81,6 +91,7 @@ class Courier:
     ) -> None:
         for parcel_id in await self._store.recover_interrupted(side_effecting_by_route):
             self._log.info("execution_recovered", parcel_id=parcel_id)
+            self._notify(ExecutionRecovered(parcel_id))
         try:
             await self._serve(task_status)
         finally:
@@ -223,6 +234,7 @@ class Courier:
                 _ = self._unsettled.pop(resource, None)
                 _ = self._backoff.pop(resource, None)
                 self._log.settled(pending.parcel, resource, result.status)
+                self._notify(DeliverySettled(pending.parcel.id, result.status))
             except Exception as error:
                 # An uncommitted execution remains in the store. Never settle it as a business failure.
                 self._log.error(

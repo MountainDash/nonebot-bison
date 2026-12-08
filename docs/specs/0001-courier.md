@@ -306,6 +306,8 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 `Courier(..., logger=...)` 只使用调用方提供的 Loguru logger，保留其绑定上下文。运输事件另带 `component=courier` 和事件名：就绪/停止、中断恢复、入队及执行开始、结算和故障。`delivery_settled.status` 来自 Store 的实际返回值，不把已拒绝的输出记成成功，不把写入故障记成死信。日志的过滤、输出和生命周期归调用方；日志失败不触发业务重试，也不取代存储事实。
 
+宿主可在构造时传 `observe: Callable[[Event], None]`，从 `courier.events` 导入 `Event`、`ExecutionRecovered` 和 `DeliverySettled`。恢复提交后每个恢复的包裹触发一次 `ExecutionRecovered(parcel_id)`。worker 结算提交后触发 `DeliverySettled(parcel_id, status)`，包含重试的 `DELIVERING` 和输出被拒的 `DEAD`。观察器在服务任务中同步执行，应快速返回。异常记录为 `observer_failed`，后续投递继续。宿主直接调用 Store 并持有外部事务时，由宿主在自身提交成功后通知观察器。
+
 排查一次已派发的投递时，`selection_not_started`（DEBUG）表示 Store 复核后未开始执行，不推断是暂停、换了 head 还是尚未到期。`settlement_retry_started`（DEBUG）表示 worker 正在重试已有写集，不是再次调用站点，也不代表结算已经成功。
 
 `parcel_status(ids)` 只投影 `receipt.state.status` 的五态标签，不展开运输阶段或失败详情。它提供批量状态对账，供 bison GC 使用，避免跨 schema join。运输事件可用于指标和日志，但 GC 的正确性不得依赖事件零丢失；周期状态对账才是兜底。

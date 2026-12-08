@@ -13,7 +13,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier import Courier
-from courier.di import DependencyValidationError, FromPayload, MetaKey, PreparedCall
+from courier.di import BoundCall, DependencyValidationError, FromPayload, MetaKey, PreparedCall
 from courier.parcel import Dead, Delivered, Delivering, ErrorKind, Parcel, Receipt, ReceiptStatus
 from courier.presets.memory_store import MemoryStore
 from courier.station import Registry, Route
@@ -484,12 +484,12 @@ async def test_persisted_bad_input_and_missing_invocation_context_settle_differe
         await courier.start(host)
         _ = await courier.post(parcel)
         done = courier.subscribe_wakeup()
-        original = PreparedCall[None].__call__
+        original = PreparedCall[None].bind
 
-        async def omit_parcel(prepared: PreparedCall[None], _delivery: Parcel) -> None:
-            await original(prepared)  # A wiring fault: valid data exists but never reached the input reader.
+        async def omit_parcel(prepared: PreparedCall[None], _delivery: Parcel) -> BoundCall[None]:
+            return await original(prepared)
 
-        with patch.object(PreparedCall, "__call__", omit_parcel) if missing_delivery else nullcontext():
+        with patch.object(PreparedCall, "bind", omit_parcel) if missing_delivery else nullcontext():
             assert await courier.dispatch_one()
             await done()
         receipt = (await store.read(parcel.id)).parcel.receipt
@@ -500,7 +500,7 @@ async def test_persisted_bad_input_and_missing_invocation_context_settle_differe
             assert receipt.state == Delivering(phase="executing") and receipt.attempts == {}
             assert await store.dead_letter(parcel.id) is None
         else:
-            assert isinstance(receipt.state, Dead)
+            assert isinstance(receipt.state, Dead) and receipt.attempts == {}
             assert receipt.last_failure is not None and receipt.last_failure.kind is ErrorKind.PERMANENT
 
 

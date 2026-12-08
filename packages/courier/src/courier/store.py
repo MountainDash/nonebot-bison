@@ -99,6 +99,12 @@ class DeadLetter:
     route: tuple[str, ...]
     attempt_count: int
     last_failure: Failure | None
+    outcome_unknown: bool = False
+
+    @property
+    def stage(self) -> station.Route:
+        """The station route where this generation ended."""
+        return station.Route.from_waybill(self.waybill)
 
     @classmethod
     def from_parcel(cls, parcel: Parcel) -> Self:
@@ -109,6 +115,7 @@ class DeadLetter:
             receipt.route,
             receipt.attempts.get(parcel.waybill.address, 0),
             receipt.last_failure,
+            outcome_unknown=receipt.outcome_unknown,
         )
 
 

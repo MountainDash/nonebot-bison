@@ -236,6 +236,14 @@ pacing 分三类，不得互相覆盖：
 
 成功路径使用资源画像声明的间隔与显式延期；失败路径使用重试公式。统一 jitter 由 courier 施加并受配置夹紧，但任何夹紧都不得违反上游 `Retry-After`。
 
+站点适配器用 `courier.station.StationFailure` 分别声明失败分类和本次外部结果。`outcome_unknown` 是必填关键字，表示本次请求是否有可能已经生效。平台确认拒绝请求并要求等待时，抛出 `StationFailure(ErrorKind.TRANSIENT, outcome_unknown=False, retry_after=timedelta(minutes=2))`。请求发出后等回执超时时，抛出 `StationFailure(ErrorKind.TRANSIENT, outcome_unknown=True) from exc`。等待连接池期间能确认尚未发送时填 `False`。`retry_after` 接受非负时长，只适用于 `TRANSIENT`。worker 将本次结果与历史标记取或。对于已进入的站点，执行期限到达、局部中断或裸超时与断连仍按登记的 `side_effecting` 判断。运输记录只保存安全的错误分类与说明。
+
+`Courier(..., retry_jitter=timedelta(...))` 为包裹的 5s / 30s 退避增加零到配置上限之间的随机时长。默认上限为零。资源的 `Retry-After` 从本次调用结束计时，写入 `resource_available_at`。即使第三次调用耗尽预算，同资源的下一件也须等到该期限。实际到期取包裹与资源期限的较晚者。
+
+`await prepared.bind(parcel)` 按冻结计划为这一次调用解析实参，返回 `BoundCall[T]`。`await call.invoke()` 执行一次，`call.started` 在异步目标获得控制或同步目标取得线程名额、即将调用时置位。等待依赖、等待线程名额以及站点调用共享本次投递的执行期限。普通调用方可直接 `await prepared(parcel)`。
+
+每站 `attempts` 统计站点已经实际调用且提交结算的次数，包括结算为失败的调用。站点体执行前的输入拒绝可以形成零次调用的死信。恢复的等待包裹如果已在该站记满三次，worker 直接结算死信并保留已有失败记录。未分类的异常走系统故障路径，保留执行标记和原预算。
+
 ## 9. 扇出与后代预算
 
 三条硬约束：

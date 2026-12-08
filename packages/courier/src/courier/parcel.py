@@ -197,7 +197,7 @@ class Parcel(_WireModel):
         variant = _VARIANT.validate_python(variant, strict=True)
         key = json.dumps([self.id, address, variant], ensure_ascii=True, separators=(",", ":")).encode("ascii")
         return Parcel.new(
-            id=f"child:v1:{hashlib.sha256(key).hexdigest()}",
+            id=f"child:{hashlib.sha256(key).hexdigest()}",
             address=address,
             kind=kind,
             payload=payload,

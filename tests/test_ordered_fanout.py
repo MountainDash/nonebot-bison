@@ -31,8 +31,12 @@ def test_derived_identity_and_business_digest_survive_independent_replays() -> N
         return parent.derive(address="send", kind="report", variant=key, payload=payload)
 
     a, b = child("room-A", "body"), child("room-B", "body")
-    assert a.id == "child:v1:d733da32e30553983b8fadaca4787abb82450e2374c81f4a2270db06070873db"
+    assert a.id == "child:d733da32e30553983b8fadaca4787abb82450e2374c81f4a2270db06070873db"
     assert a.id != b.id and a.waybill.content_hash == b.waybill.content_hash
+    grandchild = a.derive(address="archive", kind="report", variant="room-A", payload="body")
+    assert grandchild.waybill.parent_id == a.id
+    assert grandchild.waybill.root_id == parent.waybill.root_id
+    assert grandchild.waybill.generation == parent.waybill.generation
     changed = child("room-A", "changed")
     assert changed.id == a.id and changed.waybill.content_hash != a.waybill.content_hash
     assert (a.waybill.parent_id, a.waybill.root_id, a.waybill.generation) == (parent.id, "content", 2)

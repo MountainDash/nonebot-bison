@@ -82,7 +82,7 @@ Receipt {
 - Store 重复写入同一 id 且 `content_hash` 相同，是幂等成功，不重复占用后代预算；首次写入的 `parent_id` 等审计字段保持不变，后续重放不改写血缘。同一 id 但摘要不同是冲突错误，**不得用 `ON CONFLICT DO NOTHING` 静默保留旧值**。
 - 幂等记录的保留期不得短于任何合法重试、补抓或人工重投仍可能引用它的期间。
 
-`parent.derive(address=..., kind=..., variant=..., payload=...)` 构造子包裹。`variant` 是非空字符串，例如订阅身份。`child:v1:` 后接 `[父 id, 地址, variant]` 的紧凑 ASCII 转义 JSON 的 SHA-256 小写十六进制摘要。相同输入在重跑或输出换序时仍得到相同 ID。载荷按业务内容单独计算摘要，因此相同输出身份改了内容仍能被 Store 检出。子件继承根、投递代和已途经路线，从等待和空尝试记录开始。宿主显式提供子件需要的 metadata。
+`parent.derive(address=..., kind=..., variant=..., payload=...)` 构造子包裹。`variant` 是非空字符串，例如订阅身份。`child:` 后接 `[父 id, 地址, variant]` 的紧凑 ASCII 转义 JSON 的 SHA-256 小写十六进制摘要。相同输入在重跑或输出换序时仍得到相同 ID。载荷按业务内容单独计算摘要，因此相同输出身份改了内容仍能被 Store 检出。每一跳都用直接父件的 ID 派生下一件，血缘由 `parent_id` 串起。子件继承根、投递代和已途经路线，从等待和空尝试记录开始。宿主显式提供子件需要的 metadata。
 
 `route` 在每个新地址执行前追加。重试当前地址不重复追加；返回任何已经出现在 `route` 中的地址都构成循环，包括 `A → B → A`，以 `routing` 进死信。人工重投是新一代，重置当前执行路线，但通过 `retry_of` 保留完整审计关系。
 

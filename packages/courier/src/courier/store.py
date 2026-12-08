@@ -192,6 +192,16 @@ class Store[ParcelT](Protocol):
         """
         ...
 
+    async def enqueue_many(
+        self, parcels: tuple[ParcelT, ...], *, connection: AsyncConnection | None = None
+    ) -> tuple[EnqueueOutcome, ...]:
+        """Admit an ordered batch atomically, returning one enqueue result per input position.
+
+        Check each id against committed rows and earlier members of this batch. Any refusal or storage
+        fault aborts the batch. With a caller-owned connection, the caller controls the final commit.
+        """
+        ...
+
     async def waiting_heads(self) -> tuple[WaitingHead, ...]:
         """List only waiting heads, including those not yet due. Use the later of the parcel and resource deadlines."""
         ...

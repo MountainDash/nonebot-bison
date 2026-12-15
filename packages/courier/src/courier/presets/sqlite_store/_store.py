@@ -6,7 +6,7 @@ The host controls the final commit of any transaction it supplies.
 
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import batched
 from types import MappingProxyType
@@ -55,21 +55,9 @@ __all__ = ["SQLiteStore"]
 _STATUS_CHUNK: Final = 500
 
 
-def _later(first: datetime | None, second: datetime | None) -> datetime | None:
-    if first is None:
-        return second
-    return first if second is None else max(first, second)
-
-
 def _snapshot(parcel: Parcel) -> Parcel:
     # model_validate(parcel) would trust mutable containers such as receipt.attempts.
     return Parcel.model_validate(parcel.model_dump(warnings="error"))
-
-
-def _resource_key(value: object) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError("resource selector must return a non-empty string")
-    return value
 
 
 class _UnknownRoute(StoreError):
@@ -82,8 +70,7 @@ class _RequeueRequired(StoreError):
 
 @dataclass(frozen=True, slots=True)
 class _Staged:
-    parcel: Parcel
-    resource: str
+    row: StoredParcel
     budget_root_id: str
 
 
@@ -93,7 +80,7 @@ class SQLiteStore(Store[Parcel]):
     def __init__(
         self,
         engine: AsyncEngine,
-        resources: Mapping[station.Route, station.ResourceSelector],
+        resources: Mapping[station.Route, station.AdmissionSelector],
         *,
         descendant_limit: int = DEFAULT_DESCENDANT_LIMIT,
     ) -> None:
@@ -103,7 +90,7 @@ class SQLiteStore(Store[Parcel]):
         self._engine: AsyncEngine = engine
         self._descendant_limit: int = descendant_limit
         # A registry supplies a live read-only view as stations are added; ordinary caller maps are snapshots.
-        self._resources: Mapping[station.Route, station.ResourceSelector] = (
+        self._resources: Mapping[station.Route, station.AdmissionSelector] = (
             resources if isinstance(resources, MappingProxyType) else dict(resources)
         )
         # Queue this instance's standalone writes before borrowing pool connections.
@@ -140,34 +127,33 @@ class SQLiteStore(Store[Parcel]):
             async with self._engine.connect() as owned:
                 yield owned
 
-    async def _rebuild_lane(self, connection: AsyncConnection, resource: str, deadline: datetime | None = None) -> None:
-        """Recompute the lane from its rows. The resource deadline belongs to the resource, not to a head."""
-        previous = await _rows.load_lane(connection, resource)
-        available = _later(previous.resource_available_at if previous is not None else None, deadline)
-        current = await _rows.first_active(connection, resource)
-        # A lane has one executing parcel at most; an older parcel that resumed cannot preempt it.
-        for row in await _rows.executing(connection, resource):
+    async def _rebuild_lane(self, connection: AsyncConnection, key: str, resource: str) -> None:
+        previous = await _rows.load_lane(connection, key)
+        current = await _rows.first_active(connection, key)
+        # A resumed older parcel cannot preempt the executing head.
+        for row in await _rows.executing(connection, key):
             if (
                 current is not None
-                and row.parcel.id != current.id
+                and row.parcel.id != current.parcel.id
                 and (previous is None or previous.head != row.parcel.id)
             ):
                 raise StoreError("a parcel cannot enter execution behind an active head")
-            current = row.parcel
+            current = row
         if current is None:
-            lane = Lane(resource, available)
+            lane = Lane(key, previous.resource if previous else resource)
         else:
-            state = current.receipt.state
+            parcel = current.parcel
+            state = parcel.receipt.state
             assert isinstance(state, Delivering)
             lane = Lane(
-                resource=resource,
-                resource_available_at=available,
-                head=current.id,
-                next_attempt_at=_later(state.next_attempt_at, available),
-                attempt_count=current.receipt.attempts.get(current.waybill.address, 0),
-                last_failure=current.receipt.last_failure,
+                key=key,
+                resource=current.resource,
+                head=parcel.id,
+                parcel_due_at=state.next_attempt_at,
+                attempt_count=parcel.receipt.attempts.get(parcel.waybill.address, 0),
+                last_failure=parcel.receipt.last_failure,
             )
-        if lane != previous:
+        if previous is None or lane != replace(previous, resource_available_at=None):
             await _rows.write_lane(connection, lane, new=previous is None)
 
     @override
@@ -185,7 +171,7 @@ class SQLiteStore(Store[Parcel]):
             seq = await _rows.next_seq(conn)
             charged: dict[str, int] = {}
             admitted: dict[str, str] = {}
-            touched: set[str] = set()
+            touched: dict[str, str] = {}
             outcomes: list[EnqueueOutcome] = []
             for parcel in parcels:
                 stored_hash = admitted.get(parcel.id)
@@ -211,14 +197,14 @@ class SQLiteStore(Store[Parcel]):
                         raise StoreError("descendant budget exhausted")
                     charged[budget_root_id] = used + 1
                 snapshot = _snapshot(parcel)
-                resource = _resource_key(select(parcel))
-                await _rows.insert_parcel(conn, snapshot, resource, seq, budget_root_id)
+                row = StoredParcel.admit(snapshot, select)
+                await _rows.insert_parcel(conn, row, seq, budget_root_id)
                 seq += 1
                 admitted[parcel.id] = snapshot.waybill.content_hash
-                touched.add(resource)
+                _ = touched.setdefault(row.lane, row.resource)
                 outcomes.append(EnqueueOutcome.ENQUEUED)
-            for resource in touched:
-                await self._rebuild_lane(conn, resource)
+            for key, resource in touched.items():
+                await self._rebuild_lane(conn, key, resource)
             return tuple(outcomes)
 
     @override
@@ -232,7 +218,7 @@ class SQLiteStore(Store[Parcel]):
             raise ValueError("now must be timezone-aware")
         async with self._writing(None) as connection:
             row = await _rows.load_parcel(connection, parcel_id)
-            lane = None if row is None else await _rows.load_lane(connection, row.resource)
+            lane = None if row is None else await _rows.load_lane(connection, row.lane)
             if row is None or lane is None or lane.head != parcel_id:
                 return None
             if lane.next_attempt_at is not None and lane.next_attempt_at > now:
@@ -256,7 +242,7 @@ class SQLiteStore(Store[Parcel]):
     async def recover_interrupted(self, side_effecting_by_route: Mapping[station.Route, bool]) -> tuple[str, ...]:
         async with self._writing(None) as connection:
             restored: list[str] = []
-            touched: set[str] = set()
+            touched: dict[str, str] = {}
             for row in await _rows.executing(connection):
                 parcel = row.parcel
                 route = station.Route.from_waybill(parcel.waybill)
@@ -274,9 +260,9 @@ class SQLiteStore(Store[Parcel]):
                 )
                 await _rows.update_parcel(connection, parcel.model_copy(update={"receipt": recovered}))
                 restored.append(parcel.id)
-                touched.add(row.resource)
-            for resource in touched:
-                await self._rebuild_lane(connection, resource)
+                _ = touched.setdefault(row.lane, row.resource)
+            for key, resource in touched.items():
+                await self._rebuild_lane(connection, key, resource)
             return tuple(restored)
 
     async def _stage_outputs(
@@ -337,9 +323,9 @@ class SQLiteStore(Store[Parcel]):
                 update={"waybill": waybill, "receipt": snapshot.receipt.model_copy(update={"route": route})}
             )
             # Selector and storage exceptions escape; neither is evidence of a bad output.
-            resource = _resource_key(select(snapshot.model_copy(deep=True)))
+            stored_child = StoredParcel.admit(snapshot, select)
             admitted[snapshot.id] = snapshot.waybill.content_hash
-            staged.append(_Staged(snapshot, resource, root_id))
+            staged.append(_Staged(stored_child, root_id))
         return tuple(staged)
 
     @override
@@ -349,7 +335,7 @@ class SQLiteStore(Store[Parcel]):
         parcel = settlement.parcel
         async with self._writing(connection) as conn:
             row = await _rows.load_parcel(conn, parcel.id)
-            lane = None if row is None else await _rows.load_lane(conn, row.resource)
+            lane = None if row is None else await _rows.load_lane(conn, row.lane)
             if row is None or lane is None or lane.head != parcel.id:
                 raise StoreError("station settlement requires the current lane head")
             original = row.parcel
@@ -377,15 +363,16 @@ class SQLiteStore(Store[Parcel]):
                 staged = outputs
             parent = original.model_copy(update={"receipt": receipt})
             seq = await _rows.next_seq(conn)
-            touched = {row.resource}
+            touched = {row.lane: row.resource}
             for item in staged:
-                await _rows.insert_parcel(conn, item.parcel, item.resource, seq, item.budget_root_id)
+                await _rows.insert_parcel(conn, item.row, seq, item.budget_root_id)
                 seq += 1
-                touched.add(item.resource)
+                _ = touched.setdefault(item.row.lane, item.row.resource)
             await _rows.update_parcel(conn, parent)
-            for resource in touched:
-                deadline = settlement.resource_available_at if resource == row.resource else None
-                await self._rebuild_lane(conn, resource, deadline)
+            if settlement.resource_available_at is not None:
+                await _rows.postpone(conn, row.resource, settlement.resource_available_at)
+            for key, resource in touched.items():
+                await self._rebuild_lane(conn, key, resource)
             return ParcelStatus(receipt.state.status)
 
     @override
@@ -430,7 +417,7 @@ class SQLiteStore(Store[Parcel]):
             select = self._resources.get(station.Route.from_waybill(parcel.waybill))
             if select is None:
                 raise _UnknownRoute("unregistered address and kind")
-            resource = _resource_key(select(parcel.model_copy(deep=True)))
+            successor = StoredParcel.admit(parcel, select)
             claimed = await conn.execute(
                 update(dead_letters)
                 .where(dead_letters.c.parcel_id == dead_id, dead_letters.c.requeued_to.is_(None))
@@ -439,8 +426,8 @@ class SQLiteStore(Store[Parcel]):
             if claimed.rowcount != 1:
                 # The link is written once; this transaction read the letter before another one linked it.
                 raise StoreError(f"dead letter {dead_id!r} was linked to another redelivery")
-            await _rows.insert_parcel(conn, parcel, resource, await _rows.next_seq(conn), None)
-            await self._rebuild_lane(conn, resource)
+            await _rows.insert_parcel(conn, successor, await _rows.next_seq(conn), None)
+            await self._rebuild_lane(conn, successor.lane, successor.resource)
             return parcel.model_copy(deep=True)
 
     async def set_held(self, parcel_id: str, *, held: bool) -> None:
@@ -456,7 +443,7 @@ class SQLiteStore(Store[Parcel]):
             if state.phase != phase:
                 receipt = row.parcel.receipt.model_copy(update={"state": state.model_copy(update={"phase": phase})})
                 await _rows.update_parcel(connection, row.parcel.model_copy(update={"receipt": receipt}))
-                await self._rebuild_lane(connection, row.resource)
+                await self._rebuild_lane(connection, row.lane, row.resource)
 
     async def read(self, parcel_id: str) -> StoredParcel:
         """Read a detached row by id; raise KeyError if it was not enqueued."""
@@ -466,9 +453,9 @@ class SQLiteStore(Store[Parcel]):
             raise KeyError(parcel_id)
         return row
 
-    async def lane(self, resource: str) -> Lane | None:
+    async def lane(self, key: str) -> Lane | None:
         async with self._reading() as connection:
-            return await _rows.load_lane(connection, resource)
+            return await _rows.load_lane(connection, key)
 
     async def dead_letter(self, parcel_id: str) -> DeadLetter | None:
         async with self._reading() as connection:

@@ -148,7 +148,7 @@ async def test_seventh_output_conflicts_with_stored_parcel_and_rejects_the_entir
     assert (dead.route, dead.attempt_count, dead.last_failure) == (("relay",), 2, receipt.last_failure)
     source = await store.lane("source")
     assert source is not None and (source.head, source.resource_available_at) == (follower.id, until)
-    assert await store.read(original.id) == StoredParcel(original, "source")
+    assert await store.read(original.id) == StoredParcel(original, "source", "source")
     assert await store.parcel_status([p.id for p in first_six]) == {p.id: None for p in first_six}
     assert await store.lane("out") is None
 

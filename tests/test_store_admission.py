@@ -45,7 +45,7 @@ async def test_selectors_freeze_resources_per_parcel_not_per_address(factory: St
             parent_id="first" if id_ == "forwarded" else None,
         )
         assert await store.enqueue(parcel) is EnqueueOutcome.ENQUEUED
-        assert await store.read(id_) == StoredParcel(parcel, resource)
+        assert await store.read(id_) == StoredParcel(parcel, resource, resource)
     assert (await store.read("first")).resource == "host#account-1"
 
 
@@ -71,7 +71,7 @@ async def test_replay_and_conflict_preserve_first_parcel_without_reselecting(fac
         first.waybill.content_hash,
         conflict.waybill.content_hash,
     )
-    assert await store.read(first.id) == StoredParcel(first, "lane-1")
+    assert await store.read(first.id) == StoredParcel(first, "lane-1", "lane-1")
     assert calls == [first.id]
 
 
@@ -85,7 +85,7 @@ async def test_submitted_and_returned_parcels_do_not_alias_stored_json(factory: 
     parcel.metadata.clear()
     row = await store.read(parcel.id)
     row.parcel.receipt.attempts["a"] = 7
-    assert await store.read(parcel.id) == StoredParcel(expected, "lane")
+    assert await store.read(parcel.id) == StoredParcel(expected, "lane", "lane")
 
 
 async def test_invalid_snapshot_and_selector_failures_leave_no_row(factory: StoreFactory) -> None:
@@ -148,8 +148,8 @@ async def test_new_generation_gets_its_own_resource_while_the_dead_parcel_stays_
         now=old.waybill.created_at,
     )
     assert old.waybill.content_hash == new.waybill.content_hash
-    assert await store.read(old.id) == StoredParcel(old, "host#old")
-    assert await store.read(new.id) == StoredParcel(new, "host#rotated")
+    assert await store.read(old.id) == StoredParcel(old, "host#old", "host#old")
+    assert await store.read(new.id) == StoredParcel(new, "host#rotated", "host#rotated")
 
 
 async def test_concurrent_replays_admit_only_one_parcel(factory: StoreFactory) -> None:

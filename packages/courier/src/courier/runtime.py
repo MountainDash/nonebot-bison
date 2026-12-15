@@ -268,7 +268,7 @@ class Courier:
             try:
                 if self._service.phase == "closing":
                     continue
-                pending = self._dispatch.pending(resource)
+                pending = self._dispatch.pending(head.lane)
                 if pending is None:
                     parcel = await self._store.begin_attempt(head.parcel_id, now=self._now())
                     if parcel is None:
@@ -293,7 +293,7 @@ class Courier:
                 await checkpoint_if_cancelled()
                 operation = "settle"
                 result = await self._store.settle(pending)
-                self._dispatch.clear_retry(resource)
+                self._dispatch.clear_retry(head.lane)
                 self._log.settled(pending.parcel, resource, result.status)
                 self._notify(DeliverySettled(pending.parcel.id, result.status))
             except Exception as error:
@@ -306,7 +306,7 @@ class Courier:
                     error_type=type(error).__name__,
                 )
                 self._dispatch.retry(
-                    resource,
+                    head,
                     self._now() + timedelta(seconds=_SYSTEM_BACKOFF),
                     pending if operation == "settle" else None,
                 )

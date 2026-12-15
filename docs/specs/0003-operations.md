@@ -91,7 +91,7 @@ M2 的进程强杀测试证明进程崩溃原子性；已提交事务的断电�
 
 ### 4.2 secret 边界
 
-凭证 id 随机且不透明。secret 不进入 resource、inspect、配置快照、指标、日志、异常、死信上下文或 dry-run 报告；迁移校验只比较安全摘要或计数，不打印原值。
+凭证 id 随机且不透明。secret 不进入 lane、resource、inspect、配置快照、指标、日志、异常、死信上下文或 dry-run 报告；迁移校验只比较安全摘要或计数，不打印原值。
 
 首版明确把数据库文件及其备份列为高敏边界：能读取文件就能读取凭证，必须由操作系统权限保护。若将来要求静态加密，需要另行决定密钥来源、轮换与新增依赖，不能顺手引入。
 
@@ -101,7 +101,7 @@ M2 的进程强杀测试证明进程崩溃原子性；已提交事务的断电�
 
 | 指标 | 用途 |
 |---|---|
-| `channel_head_age_seconds{resource}` | 当前 head 积压；暂停单独标注 |
+| `channel_head_age_seconds{lane,resource}` | 当前 head 积压；暂停单独标注 |
 | `dead_letter_count{reason_kind}` | 自动运输失败 |
 | `fetch_outcome{source, result}` | 抓取与风控 |
 | `send_outcome{destination, result}` | 发送成功、确定失败、重试与 `outcome_unknown` |

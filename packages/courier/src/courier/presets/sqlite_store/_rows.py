@@ -7,8 +7,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from ...parcel import Dead, Delivering, Failure, Parcel, ReceiptStatus, Waybill
-from ...store import DeadLetter, Lane, StoredParcel, WaitingHead
-from .schema import dead_letters, lanes, parcels
+from ...store import DeadLetter, Lane, StoredParcel, WaitingHead, due_at
+from .schema import dead_letters, lanes, parcels, resources
 
 
 def _stamp(deadline: datetime | None) -> str | None:
@@ -42,71 +42,94 @@ async def charged(connection: AsyncConnection, root_id: str) -> int:
 
 async def load_parcel(connection: AsyncConnection, parcel_id: str) -> StoredParcel | None:
     row = (
-        await connection.execute(select(parcels.c.parcel, parcels.c.resource).where(parcels.c.id == parcel_id))
+        await connection.execute(
+            select(parcels.c.parcel, parcels.c.resource, parcels.c.lane).where(parcels.c.id == parcel_id)
+        )
     ).first()
     if row is None:
         return None
-    return StoredParcel(Parcel.model_validate_json(row.parcel), row.resource)
+    return StoredParcel(Parcel.model_validate_json(row.parcel), row.resource, row.lane)
 
 
-async def first_active(connection: AsyncConnection, resource: str) -> Parcel | None:
-    document = await connection.scalar(
-        select(parcels.c.parcel)
-        .where(
-            parcels.c.resource == resource,
-            parcels.c.status == ReceiptStatus.DELIVERING.value,
-            parcels.c.phase != "held",
+async def first_active(connection: AsyncConnection, key: str) -> StoredParcel | None:
+    row = (
+        await connection.execute(
+            select(parcels.c.parcel, parcels.c.resource, parcels.c.lane)
+            .where(parcels.c.lane == key, parcels.c.status == ReceiptStatus.DELIVERING.value, parcels.c.phase != "held")
+            .order_by(parcels.c.seq)
+            .limit(1)
         )
-        .order_by(parcels.c.seq)
-        .limit(1)
-    )
-    return None if document is None else Parcel.model_validate_json(document)
+    ).first()
+    if row is None:
+        return None
+    return StoredParcel(Parcel.model_validate_json(row.parcel), row.resource, row.lane)
 
 
-async def executing(connection: AsyncConnection, resource: str | None = None) -> tuple[StoredParcel, ...]:
-    query = select(parcels.c.parcel, parcels.c.resource).where(parcels.c.phase == "executing")
-    if resource is not None:
-        query = query.where(parcels.c.resource == resource)
+async def executing(connection: AsyncConnection, key: str | None = None) -> tuple[StoredParcel, ...]:
+    query = select(parcels.c.parcel, parcels.c.resource, parcels.c.lane).where(parcels.c.phase == "executing")
+    if key is not None:
+        query = query.where(parcels.c.lane == key)
     rows = await connection.execute(query.order_by(parcels.c.seq))
-    return tuple(StoredParcel(Parcel.model_validate_json(row.parcel), row.resource) for row in rows)
+    return tuple(StoredParcel(Parcel.model_validate_json(row.parcel), row.resource, row.lane) for row in rows)
 
 
 async def waiting_heads(connection: AsyncConnection) -> tuple[WaitingHead, ...]:
     rows = await connection.execute(
-        select(lanes.c.resource, lanes.c.head, lanes.c.next_attempt_at)
+        select(lanes.c.key, lanes.c.resource, lanes.c.head, lanes.c.parcel_due_at, resources.c.available_at)
+        .select_from(lanes)
         .join(parcels, parcels.c.id == lanes.c.head)
+        .outerjoin(resources, resources.c.resource == lanes.c.resource)
         .where(parcels.c.phase == "waiting")
-        .order_by(lanes.c.resource)
+        .order_by(lanes.c.key)
     )
-    return tuple(WaitingHead(resource, head, _parse_deadline(due)) for resource, head, due in rows)
+    return tuple(
+        WaitingHead(key, resource, head, due_at(_parse_deadline(local), _parse_deadline(shared)))
+        for key, resource, head, local, shared in rows
+    )
 
 
-async def load_lane(connection: AsyncConnection, resource: str) -> Lane | None:
-    row = (await connection.execute(select(lanes).where(lanes.c.resource == resource))).first()
+async def load_lane(connection: AsyncConnection, key: str) -> Lane | None:
+    query = (
+        select(lanes, resources.c.available_at)
+        .outerjoin(resources, resources.c.resource == lanes.c.resource)
+        .where(lanes.c.key == key)
+    )
+    row = (await connection.execute(query)).first()
     if row is None:
         return None
     return Lane(
+        row.key,
         row.resource,
-        _parse_deadline(row.resource_available_at),
         row.head,
-        _parse_deadline(row.next_attempt_at),
+        _parse_deadline(row.parcel_due_at),
         row.attempt_count,
         None if row.last_failure is None else Failure.model_validate_json(row.last_failure),
+        resource_available_at=_parse_deadline(row.available_at),
     )
+
+
+async def postpone(connection: AsyncConnection, resource: str, deadline: datetime) -> None:
+    # Compare instants in Python: text order is incorrect for timestamps with different offsets.
+    match = resources.c.resource == resource
+    previous = _parse_deadline(await connection.scalar(select(resources.c.available_at).where(match)))
+    if previous is None:
+        _ = await connection.execute(resources.insert().values(resource=resource, available_at=_stamp(deadline)))
+    elif deadline > previous:
+        _ = await connection.execute(resources.update().where(match).values(available_at=_stamp(deadline)))
 
 
 async def write_lane(connection: AsyncConnection, lane: Lane, *, new: bool) -> None:
     values = dict(
+        resource=lane.resource,
         head=lane.head,
-        resource_available_at=_stamp(lane.resource_available_at),
-        next_attempt_at=_stamp(lane.next_attempt_at),
+        parcel_due_at=_stamp(lane.parcel_due_at),
         attempt_count=lane.attempt_count,
         last_failure=_failure_json(lane.last_failure),
     )
     if new:
-        _ = await connection.execute(lanes.insert().values(resource=lane.resource, **values))
+        _ = await connection.execute(lanes.insert().values(key=lane.key, **values))
     else:
-        _ = await connection.execute(lanes.update().where(lanes.c.resource == lane.resource).values(**values))
+        _ = await connection.execute(lanes.update().where(lanes.c.key == lane.key).values(**values))
 
 
 async def load_dead_letter(connection: AsyncConnection, parcel_id: str) -> DeadLetter | None:
@@ -124,15 +147,15 @@ async def load_dead_letter(connection: AsyncConnection, parcel_id: str) -> DeadL
     )
 
 
-async def insert_parcel(
-    connection: AsyncConnection, parcel: Parcel, resource: str, seq: int, budget_root_id: str | None
-) -> None:
+async def insert_parcel(connection: AsyncConnection, row: StoredParcel, seq: int, budget_root_id: str | None) -> None:
     """Insert the parcel and, when dead, its audit in the caller's transaction."""
+    parcel = row.parcel
     _ = await connection.execute(
         parcels.insert().values(
             id=parcel.id,
             seq=seq,
-            resource=resource,
+            resource=row.resource,
+            lane=row.lane,
             budget_root_id=budget_root_id,
             status=parcel.receipt.state.status.value,
             phase=_phase(parcel),

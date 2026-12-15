@@ -32,6 +32,7 @@ __all__ = [
     "StoreError",
     "StoredParcel",
     "WaitingHead",
+    "due_at",
 ]
 
 
@@ -64,30 +65,61 @@ class EnqueueOutcome(Enum):
     ALREADY_EXISTS = "already_exists"
 
 
+def _key(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} selector must return a non-empty string")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class StoredParcel:
-    """The resource belongs to the stored row, not the parcel's wire format or digest."""
+    """Keys are frozen at admission and stay outside the parcel's wire format and digest."""
 
     parcel: Parcel
     resource: str
+    lane: str
+
+    @classmethod
+    def admit(cls, snapshot: Parcel, select: station.AdmissionSelector) -> Self:
+        # Selectors may access mutable payloads. Neither may alter the other's input or the stored row.
+        if isinstance(select, station.Selectors):
+            resource = _key(select.resource(snapshot.model_copy(deep=True)), "resource")
+            lane = _key(select.order_by(snapshot.model_copy(deep=True)), "order_by")
+        else:
+            lane = resource = _key(select(snapshot.model_copy(deep=True)), "resource")
+        return cls(snapshot, resource, lane)
 
 
 @dataclass(frozen=True, slots=True)
 class Lane:
-    """The resource deadline survives head changes; the attempt and failure belong to the head."""
+    """FIFO projection plus the current resource deadline supplied at read time."""
 
+    key: str
     resource: str
-    resource_available_at: datetime | None
     head: str | None = None
-    next_attempt_at: datetime | None = None
+    parcel_due_at: datetime | None = None
     attempt_count: int = 0
     last_failure: Failure | None = None
+    resource_available_at: datetime | None = field(default=None, kw_only=True)
+
+    @property
+    def next_attempt_at(self) -> datetime | None:
+        if self.head is None:
+            return None
+        return due_at(self.parcel_due_at, self.resource_available_at)
+
+
+def due_at(parcel: datetime | None, resource: datetime | None) -> datetime | None:
+    if parcel is None:
+        return resource
+    return parcel if resource is None else max(parcel, resource)
 
 
 @dataclass(frozen=True, slots=True)
 class WaitingHead:
     """A waiting parcel at the front of its lane. None means neither parcel nor resource delays it."""
 
+    lane: str
     resource: str
     parcel_id: str
     due_at: datetime | None
@@ -212,7 +244,7 @@ class Store[ParcelT](Protocol):
         ...
 
     async def begin_attempt(self, parcel_id: str, *, now: datetime) -> ParcelT | None:
-        """Mark this parcel executing if it is still the due, waiting head of its frozen resource.
+        """Mark a waiting head executing only if its parcel and shared resource are both due.
 
         Recheck at the supplied timezone-aware time. A stale or not-yet-due selection returns None, never
         another parcel. Commit the marker and route before returning a detached parcel; marking consumes no retry.

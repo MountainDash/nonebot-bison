@@ -45,7 +45,7 @@
 | 0002 | 信道是逻辑车道，顺序由「单在途」保证；不引入序列号与 Resequencer | [ADR](../adr/0002-channel-is-a-logical-lane.md) |
 | 0003 | 依赖注入：绑定与校验解耦，直接执行冻结计划 | [ADR](../adr/0003-di-open-vocabulary-closed-mechanism.md) |
 | 0004 | 首版持久化只支持 SQLite，用 SQLAlchemy Core 复用宿主 engine 和事务，独立管理各自的表 | [ADR](../adr/0004-store-sqlalchemy-core.md) |
-| 0005 | 信道按资源划分，资源粒度等于站点粒度 | [ADR](../adr/0005-resource-key-equals-station-granularity.md) |
+| 0005 | 按信道保序，按资源共享节流与冷却 | [ADR](../adr/0005-resource-key-equals-station-granularity.md) |
 | 0006 | 配置由组件声明 schema，配置系统不单独成包 | [ADR](../adr/0006-config-declared-by-components.md) |
 | 0007 | 渲染产物与传输无关，渲染计划包含能力变体与可见降级 | [ADR](../adr/0007-rendered-content-is-transport-neutral.md) |
 | 0008 | 带显式例外的 at-least-once：无未报告损失，不承诺绝对零重复 | [ADR](../adr/0008-at-least-once-with-explicit-losses.md) |

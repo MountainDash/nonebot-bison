@@ -36,11 +36,12 @@ async def test_fresh_install_creates_the_transport_tables_and_indexes(sql_engine
         assert set(await connection.run_sync(_table_names)) == {
             "courier_parcels",
             "courier_lanes",
+            "courier_resources",
             "courier_dead_letters",
             "courier_schema_version",
         }
         assert await connection.run_sync(_parcel_indexes) == {
-            "courier_parcels_resource_seq": ["resource", "seq"],
+            "courier_parcels_lane_seq": ["lane", "seq"],
             "courier_parcels_budget_root": ["budget_root_id"],
             "courier_parcels_phase": ["phase"],
         }
@@ -50,9 +51,9 @@ async def test_admission_order_is_unique_even_for_parcels_on_different_resources
     async with sql_engine.begin() as connection:
         _ = await schema.install_schema(connection)
         insert = schema.parcels.insert().values(seq=1, status="DELIVERING", phase="waiting", parcel="{}")
-        _ = await connection.execute(insert.values(id="first", resource="a"))
+        _ = await connection.execute(insert.values(id="first", resource="a", lane="one"))
         with pytest.raises(IntegrityError):
-            _ = await connection.execute(insert.values(id="second", resource="b"))
+            _ = await connection.execute(insert.values(id="second", resource="b", lane="two"))
 
 
 async def test_a_fresh_database_has_no_version_until_it_is_installed(sql_engine: AsyncEngine) -> None:
@@ -89,7 +90,7 @@ async def test_installing_again_keeps_existing_rows_and_tables_of_other_owners(s
     async with sql_engine.begin() as connection:
         _ = await connection.exec_driver_sql("CREATE TABLE host_notes (id TEXT NOT NULL PRIMARY KEY)")
         _ = await schema.install_schema(connection)
-        _ = await connection.execute(schema.lanes.insert().values(resource="room", attempt_count=0))
+        _ = await connection.execute(schema.lanes.insert().values(key="source", resource="room", attempt_count=0))
     async with sql_engine.begin() as connection:
         assert await schema.install_schema(connection) == schema.SCHEMA_VERSION
         assert (await connection.execute(select(schema.lanes.c.resource))).scalars().all() == ["room"]
@@ -98,14 +99,24 @@ async def test_installing_again_keeps_existing_rows_and_tables_of_other_owners(s
 
 
 async def test_a_database_written_by_another_version_is_refused_and_left_alone(sql_engine: AsyncEngine) -> None:
+    version = schema.SCHEMA_VERSION + 1
     async with sql_engine.begin() as connection:
         _ = await schema.install_schema(connection)
-        _ = await connection.execute(schema.schema_version.update().values(version=schema.SCHEMA_VERSION + 1))
+        _ = await connection.execute(schema.schema_version.update().values(version=version))
+        _ = await connection.execute(schema.lanes.insert().values(key="source", resource="room", attempt_count=2))
+        definitions = (await connection.exec_driver_sql("SELECT name, sql FROM sqlite_master ORDER BY name")).all()
 
     async with sql_engine.begin() as connection:
         with pytest.raises(StoreError, match="version"):
             _ = await schema.install_schema(connection)
-        assert await schema.read_schema_version(connection) == schema.SCHEMA_VERSION + 1
+    async with sql_engine.connect() as connection:
+        assert await schema.read_schema_version(connection) == version
+        current = await connection.exec_driver_sql("SELECT name, sql FROM sqlite_master ORDER BY name")
+        assert current.all() == definitions
+        rows = await connection.execute(
+            select(schema.lanes.c.key, schema.lanes.c.resource, schema.lanes.c.attempt_count)
+        )
+        assert rows.all() == [("source", "room", 2)]
 
 
 @pytest.mark.parametrize("invalid", [1.5, "invalid", b"1"])

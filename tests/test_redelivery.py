@@ -118,12 +118,12 @@ async def test_concurrent_requeue_commits_one_successor_and_returns_its_detached
         )
     assert selected == [old.id, first.id]
     assert await store.dead_letter(old.id) == replace(before, requeued_to=first.id)
-    assert await store.read(old.id) == StoredParcel(old, "account:old")
+    assert await store.read(old.id) == StoredParcel(old, "account:old", "account:old")
     assert await boundary.parcel_status([loser]) == {loser: None}
     expected = first.model_copy(deep=True)
     first.metadata.clear()
     metadata.clear()
-    assert await store.read(first.id) == StoredParcel(expected, "account:rotated")
+    assert await store.read(first.id) == StoredParcel(expected, "account:rotated", "account:rotated")
 
     finished = expected.model_copy(
         update={
@@ -177,7 +177,7 @@ async def test_failed_or_colliding_new_root_leaves_the_dead_letter_available(
     new = await store.requeue(
         old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}, now=_NOW
     )
-    assert await store.read(new.id) == StoredParcel(new, "render")
+    assert await store.read(new.id) == StoredParcel(new, "render", "render")
 
 
 @pytest.mark.parametrize("state", [Delivering(), Cancelled(), Dropped(), Delivered()])

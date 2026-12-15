@@ -28,16 +28,11 @@ from ..store import (
 __all__ = ["MemoryStore"]
 
 
-def _later(first: datetime | None, second: datetime | None) -> datetime | None:
-    if first is None:
-        return second
-    return first if second is None else max(first, second)
-
-
 @dataclass(slots=True)
 class _State:
     rows: dict[str, StoredParcel] = field(default_factory=dict)
     lanes: dict[str, Lane] = field(default_factory=dict)
+    available: dict[str, datetime] = field(default_factory=dict)
     dead_letters: dict[str, DeadLetter] = field(default_factory=dict)
 
     descendants: dict[str, int] = field(default_factory=dict)
@@ -51,25 +46,34 @@ class _State:
 
     def fork(self) -> _State:
         # Writers replace rows; no writer mutates containers inside an already published receipt or parcel.
-        return _State(self.rows.copy(), self.lanes.copy(), self.dead_letters.copy(), self.descendants.copy())
+        return _State(
+            rows=self.rows.copy(),
+            lanes=self.lanes.copy(),
+            available=self.available.copy(),
+            dead_letters=self.dead_letters.copy(),
+            descendants=self.descendants.copy(),
+        )
 
     def write_row(self, row: StoredParcel, resource_available_at: datetime | None = None) -> None:
         parcel = row.parcel
         self.rows[parcel.id] = row
         if isinstance(parcel.receipt.state, Dead):
             self.dead_letters[parcel.id] = DeadLetter.from_parcel(parcel)
-        self.project(row.resource, resource_available_at)
+        if resource_available_at is not None:
+            self.available[row.resource] = max(
+                self.available.get(row.resource, resource_available_at), resource_available_at
+            )
+        self.project(row.lane, row.resource)
 
-    def project(self, resource: str, deadline: datetime | None) -> None:
-        previous = self.lanes.get(resource)
-        available = _later(previous.resource_available_at if previous else None, deadline)
-        lane = Lane(resource, available)
+    def project(self, key: str, resource: str) -> None:
+        previous = self.lanes.get(key)
+        lane = Lane(key, previous.resource if previous else resource)
         # Dict insertion order is admission order; replacing a receipt never changes that position.
         for row in self.rows.values():
             parcel = row.parcel
             receipt = parcel.receipt
             state = receipt.state
-            if row.resource != resource or not isinstance(state, Delivering) or state.phase == "held":
+            if row.lane != key or not isinstance(state, Delivering) or state.phase == "held":
                 continue
             if lane.head is not None:
                 if state.phase != "executing":
@@ -78,14 +82,18 @@ class _State:
                 if previous is None or previous.head != parcel.id:
                     raise StoreError("a parcel cannot enter execution behind an active head")
             lane = Lane(
-                resource,
-                available,
+                key,
+                row.resource,
                 parcel.id,
-                _later(state.next_attempt_at, available),
+                state.next_attempt_at,
                 receipt.attempts.get(parcel.waybill.address, 0),
                 receipt.last_failure,
             )
-        self.lanes[resource] = lane
+        self.lanes[key] = lane
+
+    def lane(self, key: str) -> Lane:
+        lane = self.lanes[key]
+        return replace(lane, resource_available_at=self.available.get(lane.resource))
 
 
 def _require_local(connection: AsyncConnection | None) -> None:
@@ -106,18 +114,12 @@ def _snapshot(parcel: Parcel) -> Parcel:
     return Parcel.model_validate(parcel.model_dump(warnings="error"))
 
 
-def _resource_key(value: object) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValueError("resource selector must return a non-empty string")
-    return value
-
-
 class MemoryStore(Store[Parcel]):
     """Each (address, kind) selects an opaque resource identity, never credential material."""
 
     def __init__(
         self,
-        resources: Mapping[station.Route, station.ResourceSelector],
+        resources: Mapping[station.Route, station.AdmissionSelector],
         *,
         descendant_limit: int = DEFAULT_DESCENDANT_LIMIT,
     ) -> None:
@@ -125,14 +127,14 @@ class MemoryStore(Store[Parcel]):
             raise ValueError("descendant_limit must be a nonnegative integer")
         self._descendant_limit: int = descendant_limit
         # A registry supplies a live read-only view as stations are added; ordinary caller maps are snapshots.
-        self._resources: Mapping[station.Route, station.ResourceSelector] = (
+        self._resources: Mapping[station.Route, station.AdmissionSelector] = (
             resources if isinstance(resources, MappingProxyType) else dict(resources)
         )
         self._state: _State = _State()
 
     def _select_for_new(
         self, state: _State, parcel: Parcel, *, requeue: bool = False
-    ) -> station.ResourceSelector | None:
+    ) -> station.AdmissionSelector | None:
         if (existing := state.rows.get(parcel.id)) is not None:
             stored_hash = existing.parcel.waybill.content_hash
             if stored_hash != parcel.waybill.content_hash:
@@ -170,7 +172,7 @@ class MemoryStore(Store[Parcel]):
                 ):
                     raise StoreError("descendant budget exhausted")
                 snapshot = _snapshot(parcel)
-                draft.write_row(StoredParcel(snapshot, _resource_key(select(parcel))))
+                draft.write_row(StoredParcel.admit(snapshot, select))
                 outcomes.append(EnqueueOutcome.ENQUEUED)
         result = tuple(outcomes)
         self._state = draft
@@ -179,9 +181,9 @@ class MemoryStore(Store[Parcel]):
     @override
     async def waiting_heads(self) -> tuple[WaitingHead, ...]:
         return tuple(
-            WaitingHead(lane.resource, lane.head, lane.next_attempt_at)
-            for lane in self._state.lanes.values()
-            if lane.head is not None
+            WaitingHead(key, lane.resource, lane.head, lane.next_attempt_at)
+            for key in self._state.lanes
+            if (lane := self._state.lane(key)).head is not None
             and isinstance(state := self._state.rows[lane.head].parcel.receipt.state, Delivering)
             and state.phase == "waiting"
         )
@@ -193,7 +195,7 @@ class MemoryStore(Store[Parcel]):
         row = self._state.rows.get(parcel_id)
         if row is None:
             return None
-        lane = self._state.lanes[row.resource]
+        lane = self._state.lane(row.lane)
         if lane.head != parcel_id or (lane.next_attempt_at is not None and lane.next_attempt_at > now):
             return None
         parcel = row.parcel
@@ -209,7 +211,7 @@ class MemoryStore(Store[Parcel]):
         )
         marked = parcel.model_copy(update={"receipt": executing})
         draft = self._state.fork()
-        draft.write_row(StoredParcel(marked, row.resource))
+        draft.write_row(replace(row, parcel=marked))
         result = marked.model_copy(deep=True)
         self._state = draft
         return result
@@ -234,7 +236,7 @@ class MemoryStore(Store[Parcel]):
                     "outcome_unknown": receipt.outcome_unknown or effectful,
                 }
             )
-            draft.write_row(StoredParcel(parcel.model_copy(update={"receipt": recovered}), row.resource))
+            draft.write_row(replace(row, parcel=parcel.model_copy(update={"receipt": recovered})))
             interrupted.append(parcel.id)
         restored_ids = tuple(interrupted)
         self._state = draft
@@ -282,7 +284,7 @@ class MemoryStore(Store[Parcel]):
                 update={"waybill": waybill, "receipt": snapshot.receipt.model_copy(update={"route": route})}
             )
             # Selector and storage exceptions escape; neither is evidence of a bad output.
-            draft.write_row(StoredParcel(snapshot, _resource_key(select(snapshot.model_copy(deep=True)))))
+            draft.write_row(StoredParcel.admit(snapshot, select))
         return None
 
     @override
@@ -292,7 +294,7 @@ class MemoryStore(Store[Parcel]):
         _require_local(connection)
         parcel = settlement.parcel
         row = self._state.rows.get(parcel.id)
-        if row is None or self._state.lanes[row.resource].head != parcel.id:
+        if row is None or self._state.lanes[row.lane].head != parcel.id:
             raise StoreError("station settlement requires the current lane head")
         original = row.parcel
         if parcel.waybill != original.waybill:
@@ -316,7 +318,7 @@ class MemoryStore(Store[Parcel]):
             draft = self._state.fork()  # Discard every staged child, including its lane projection.
             receipt = receipt.model_copy(update={"state": Dead(), "last_failure": rejection})
         parent = original.model_copy(update={"receipt": receipt})
-        draft.write_row(StoredParcel(parent, row.resource), settlement.resource_available_at)
+        draft.write_row(replace(row, parcel=parent), settlement.resource_available_at)
         result = ParcelStatus(receipt.state.status)
         # No suspension or writes to published rows between checking the head and publishing the whole write set.
         self._state = draft
@@ -355,9 +357,8 @@ class MemoryStore(Store[Parcel]):
         select = self._select_for_new(self._state, parcel, requeue=True)
         if select is None:
             raise StoreError("requeue requires an unused parcel id")
-        resource = _resource_key(select(parcel.model_copy(deep=True)))
         draft = self._state.fork()
-        draft.write_row(StoredParcel(parcel, resource))
+        draft.write_row(StoredParcel.admit(parcel, select))
         draft.dead_letters[dead_id] = replace(letter, requeued_to=parcel.id)
         result = parcel.model_copy(deep=True)
         self._state = draft
@@ -374,16 +375,16 @@ class MemoryStore(Store[Parcel]):
         if state.phase != phase:
             updated = receipt.model_copy(update={"state": state.model_copy(update={"phase": phase})})
             draft = self._state.fork()
-            draft.write_row(StoredParcel(row.parcel.model_copy(update={"receipt": updated}), row.resource))
+            draft.write_row(replace(row, parcel=row.parcel.model_copy(update={"receipt": updated})))
             self._state = draft
 
     async def read(self, parcel_id: str) -> StoredParcel:
         """Read a detached row by id; raise KeyError if it was not enqueued."""
         row = self._state.rows[parcel_id]
-        return StoredParcel(row.parcel.model_copy(deep=True), row.resource)
+        return replace(row, parcel=row.parcel.model_copy(deep=True))
 
-    async def lane(self, resource: str) -> Lane | None:
-        return self._state.lanes.get(resource)
+    async def lane(self, key: str) -> Lane | None:
+        return self._state.lane(key) if key in self._state.lanes else None
 
     async def dead_letter(self, parcel_id: str) -> DeadLetter | None:
         return self._state.dead_letters.get(parcel_id)

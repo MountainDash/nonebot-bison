@@ -1,4 +1,4 @@
-"""Fair resource dispatch and local write retries for a single worker."""
+"""Fair lane dispatch and local write retries for a single worker."""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -9,11 +9,11 @@ import anyio
 from anyio.streams.memory import MemoryObjectSendStream
 
 from .parcel import Parcel
-from .store import Settlement, WaitingHead
+from .store import Settlement, WaitingHead, due_at
 
 
 class _Retry(NamedTuple):
-    due_at: datetime
+    head: WaitingHead
     pending: Settlement[Parcel] | None
 
 
@@ -21,32 +21,39 @@ class _Retry(NamedTuple):
 class Dispatch:
     def __init__(self) -> None:
         self.busy = False
-        self._last_resource: str | None = None
+        self._last_lane: str | None = None
         self._changed = anyio.Event()
         self._retries: dict[str, _Retry] = {}
 
-    def retry(self, resource: str, due_at: datetime, pending: Settlement[Parcel] | None) -> None:
-        self._retries[resource] = _Retry(due_at, pending)
+    def retry(self, head: WaitingHead, when: datetime, pending: Settlement[Parcel] | None) -> None:
+        self._retries[head.lane] = _Retry(replace(head, due_at=when), pending)
 
-    def clear_retry(self, resource: str) -> None:
-        _ = self._retries.pop(resource, None)
+    def clear_retry(self, lane: str) -> None:
+        _ = self._retries.pop(lane, None)
 
-    def pending(self, resource: str) -> Settlement[Parcel] | None:
-        retry = self._retries.get(resource)
+    def pending(self, lane: str) -> Settlement[Parcel] | None:
+        retry = self._retries.get(lane)
         return retry.pending if retry else None
 
     def heads(self, waiting: tuple[WaitingHead, ...]) -> list[WaitingHead]:
         heads: list[WaitingHead] = []
-        for head in waiting:
-            retry = self._retries.get(head.resource)
-            if retry and (head.due_at is None or retry.due_at > head.due_at):
-                head = replace(head, due_at=retry.due_at)
+        cooldowns: dict[str, datetime] = {}
+        for head, pending in self._retries.values():
+            if pending is None:
+                continue
+            # Writing an existing result never calls the station. Only new calls must wait.
             heads.append(head)
-        heads.extend(
-            WaitingHead(resource, pending.parcel.id, due_at)
-            for resource, (due_at, pending) in self._retries.items()
-            if pending is not None
-        )
+            until = pending.resource_available_at
+            if until is not None:
+                cooldowns[head.resource] = max(cooldowns.get(head.resource, until), until)
+        for head in waiting:
+            retry = self._retries.get(head.lane)
+            if retry and retry.pending is not None:
+                continue
+            deadline = due_at(head.due_at, cooldowns.get(head.resource))
+            if retry:
+                deadline = due_at(deadline, retry.head.due_at)
+            heads.append(replace(head, due_at=deadline) if deadline != head.due_at else head)
         return heads
 
     def subscribe_wakeup(self) -> Callable[[], Awaitable[None]]:
@@ -62,9 +69,9 @@ class Dispatch:
         due = [head for head in heads if head.due_at is None or head.due_at <= now]
         if not due:
             return False
-        # Stable resource order with a moving cursor, independent of backend enumeration order.
-        last = self._last_resource
-        selected = min(due, key=lambda head: (last is not None and head.resource <= last, head.resource))
+        # Stable lane order with a moving cursor, independent of backend enumeration order.
+        last = self._last_lane
+        selected = min(due, key=lambda head: (last is not None and head.lane <= last, head.lane))
         send.send_nowait(selected)
-        self._last_resource, self.busy = selected.resource, True
+        self._last_lane, self.busy = selected.lane, True
         return True

@@ -78,15 +78,15 @@ Fetcher 优先使用上游编辑版本作为 `content_revision`；上游没有�
 
 ```text
 Source 到期
-  → fetch:<fetcher>       [resource = host#opaque_credential_id]
+  → fetch:<fetcher>       [lane = (fetch, source_id), resource = host#opaque_credential_id]
   → 每帖执行计划：parse → enrichers
   → 按有效渲染计划分组
-  → render:<renderer>     [resource = renderer:<id>]
+  → render:<renderer>     [lane = (render, source_id, render_plan), resource = renderer:<id>]
   → 按订阅与目的地扇出
-  → send:<sender>         [resource = destination:<id>]
+  → send:<sender>         [lane = (send, source_id, subscription_id, effective_revision), resource = destination:<id>]
 ```
 
-连续 inline 阶段合并执行；扇出基数变化或存在独立外部资源约束时建立站点。默认仍只有 fetch、render、send 三类站点，但 external Parser/Enricher 会按执行计划增加站点。
+以上元组表示身份组成，编码为带阶段前缀的无歧义字符串。外部 Parser 和 Enricher 同样按源与执行步骤保序，资源按各自上游约束划分。连续 inline 阶段合并执行；扇出基数变化或存在独立外部资源约束时建立站点。默认仍只有 fetch、render、send 三类站点，但 external Parser/Enricher 会按执行计划增加站点。
 
 启动装配时，每个源生成不可变的有序执行计划：
 
@@ -117,9 +117,9 @@ Source 到期
 ## 5. 扇出与顺序
 
 - Fetcher 必须返回有确定顺序的批次；通常按 `(posted_at, post_id)` 排序。禁止无序集合决定发送顺序。
-- 一次源只抓取一次；过滤在订阅扇出前按各订阅快照分别求值。
+- 同一轮询由所有订阅共享，暂时失败重试原包裹。过滤在订阅扇出前按各订阅快照分别求值。
 - 同一有效渲染计划只渲染一次，然后按订阅/目的地扇出；不同计划可以产生不同内容变体。
-- 最终顺序只承诺：**同一 Source、同一 Subscription、同一 `effective_revision` 内的内容保序**。不同源之间只有目的地信道的到达 FIFO，不承诺按 `posted_at` 全序。
+- 最终顺序只承诺：**同一 Source、同一 Subscription、同一 `effective_revision` 内的内容保序**。同一目的地的不同源独立推进。一个源发送退避时，其他源可以先发。若平台限制的是整个 Bot 账号，发送资源改用账号身份。暂停和容量仍按目的地跨信道处理。
 - 渲染降级在原渲染站点内完成并直接产生发送包裹，不另开一条可能让后续内容超车的降级信道。
 
 `effective_revision` 不同的内容不承诺跨代际顺序；配置修改只影响新内容，见 §6。
@@ -133,7 +133,7 @@ Source 到期
 | **source** | `id`、`line`、`fetcher_id`、`platform_key`、`display_name*`、`interval`、`next_poll_at`、`merge_pending`、`latest_merged_slot`、`cursor`、`revision`、`enabled` |
 | **destination** | `id`、`adapter`、`native_id`、`sender`、`revision`、`paused` |
 | **subscription** | `id`、`source_id`、`destination_id`、`renderer_id`、`filters`、`config`、`revision`、`paused`、`created_at` |
-| **source_post** | `source_id`、`post_id`、`content_revision`、内容摘要、观察状态、首次见到时间 |
+| **source_post** | `source_id`、`post_id`、`content_revision`、内容摘要、观察状态、首次见到时间、首次订阅快照引用 |
 | **execution_plan** | `plan_id`、源、`source_revision`、有序步骤与配置快照 |
 | **cutover_watermark** | 接管源、真实观察高水位、切流时间、快照内容与缺口状态 |
 | **credential** | 随机不透明 `id`、`host`、`secret`、`cooldown_until`、`last_ok_at` |
@@ -163,7 +163,7 @@ Source 到期
 | 到期项 | 真相 | 到期后做什么 |
 |---|---|---|
 | `source.next_poll_at` | bison source 表 | 入队一个抓取包裹 |
-| `receipt.state.next_attempt_at`（运输中） | courier，投影到 lane | 让唯一 worker 执行 head |
+| head 包裹期限与其资源期限中较晚者 | courier | 让唯一 worker 执行 head |
 
 调度器不直接等待站点；worker 执行期间，调度器仍能接收唤醒和处理数据库调度。源生产与 courier 消费不得各开一个扫描循环。
 
@@ -196,7 +196,7 @@ Fetcher 必须声明补抓能力：
 
 凭证 id 是随机不透明标识，不是 secret、Cookie 或可逆指纹。secret 不进入 Parcel、resource、日志、异常、死信、inspect、指标或迁移报告。
 
-资源键在入队时从包裹计算并冻结。轮换默认只影响新根包裹；旧包裹留在原信道。需要让旧内容改用新凭证时，通过人工重投创建新代并重新计算资源，不能原地修改一个已排队包裹的 lane。
+信道键和资源键在入队时从包裹计算并冻结。轮换默认只影响新根包裹；旧包裹留在原信道。需要让旧内容改用新凭证时，通过人工重投创建新代并重新计算资源，不能原地修改一个已排队包裹的 lane。
 
 人工重投使用当前有效配置、当前凭证和当前组件实现，保留原内容与自然身份，并根据当前计划选择**最早必要接入点**：
 

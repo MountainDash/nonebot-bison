@@ -28,7 +28,7 @@ async def test_begin_rechecks_selection_and_deadlines_before_publishing_an_isola
     second = _parcel("second", receipt=Receipt(route=("relay",), attempts={"relay": 2}))
     for parcel in (first, second):
         _ = await store.enqueue(parcel)
-    assert await store.waiting_heads() == (WaitingHead("shared", first.id, None),)
+    assert await store.waiting_heads() == (WaitingHead("shared", "shared", first.id, None),)
     with pytest.raises(ValueError, match="timezone-aware"):
         _ = await store.begin_attempt(first.id, now=NOW.replace(tzinfo=None))
     assert await store.begin_attempt("missing", now=NOW) is None
@@ -38,7 +38,7 @@ async def test_begin_rechecks_selection_and_deadlines_before_publishing_an_isola
     await store.set_held(first.id, held=False)
     _ = await store.settle(Settlement(_deliver(first), resource_available_at=due))
     assert await store.begin_attempt(first.id, now=due) is None
-    assert await store.waiting_heads() == (WaitingHead("shared", second.id, due),)
+    assert await store.waiting_heads() == (WaitingHead("shared", "shared", second.id, due),)
     assert await store.begin_attempt(second.id, now=NOW) is None
     assert (await store.read(second.id)).parcel == second
 
@@ -56,7 +56,7 @@ async def test_begin_rechecks_selection_and_deadlines_before_publishing_an_isola
     later = due + timedelta(seconds=5)
     backoff = stored.receipt.model_copy(update={"state": Delivering(next_attempt_at=later)})
     _ = await store.settle(Settlement(stored.model_copy(update={"receipt": backoff})))
-    assert await store.waiting_heads() == (WaitingHead("shared", second.id, later),)
+    assert await store.waiting_heads() == (WaitingHead("shared", "shared", second.id, later),)
     assert await store.begin_attempt(second.id, now=due) is None
     retry = await store.begin_attempt(second.id, now=later)
     assert retry is not None and retry.receipt.route == ("relay", "send")

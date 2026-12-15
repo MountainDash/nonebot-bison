@@ -14,8 +14,8 @@ _RESOURCES: dict[Route, ResourceSelector] = {_SEND: lambda _: "room"}
 _UNTIL = datetime(2030, 1, 1, tzinfo=UTC) + timedelta(minutes=5)
 _BACKOFF = _UNTIL + timedelta(minutes=5)
 _FAILURE = Failure(kind=ErrorKind.TRANSIENT, message="timeout")
-_HEAD = Lane("room", _UNTIL, "second", _BACKOFF, 2, _FAILURE)
-_EMPTY = Lane("room", _UNTIL, None, None, 0, None)
+_HEAD = Lane("room", "room", "second", _BACKOFF, 2, _FAILURE, resource_available_at=_UNTIL)
+_EMPTY = Lane("room", "room", resource_available_at=_UNTIL)
 
 
 def _parcel(id_: str) -> Parcel:

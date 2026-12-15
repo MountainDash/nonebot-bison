@@ -2,7 +2,7 @@
 
 courier 定义 `Store` Protocol。持久化实现接收宿主注入的 `AsyncEngine`，通过 SQLAlchemy 2.0 async **Core** 读写数据库。courier 与 bison 各自拥有自己的表和迁移，不跨 schema join。两者可以在同一个 SQLAlchemy connection/transaction 中完成一次业务原子写入。
 
-**用声明类定义表，用 Core 执行读写。** 每张表的列、约束和索引只在 `DeclarativeBase` 的子类中声明一次。首次安装时，同一份 `MetaData` 生成 DDL，Store 查询使用其中的 `Table` 对象。声明类只描述库表，包裹和凭据继续使用领域模型。已有数据库按记录的版本打开，表结构变更须显式迁移。
+**用声明类定义表，用 Core 执行读写。** 每张表的列、约束和索引只在 `DeclarativeBase` 的子类中声明一次。首次安装时，同一份 `MetaData` 生成 DDL，Store 查询使用其中的 `Table` 对象。声明类只描述库表，包裹和凭据继续使用领域模型。当前实现首次安装和版本一致性检查。已有数据库按记录的版本打开，表结构变更须显式迁移。
 
 **首版持久化只支持 SQLite。** `Store` 协议保持方言无关。内建的 `SQLiteStore` 可以使用 SQLite 的事务、锁和快照机制，按 SQLite 部署档案验收。进程内的 `MemoryStore` 继续用于无需持久化的场景。只有出现具体需求时才增加其他数据库后端，各后端须通过同一套运输语义测试和各自的恢复矩阵。
 

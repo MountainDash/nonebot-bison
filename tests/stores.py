@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from courier.parcel import Parcel
 from courier.presets.memory_store import MemoryStore
 from courier.presets.sqlite_store import SQLiteStore
-from courier.station import ResourceSelector, Route
+from courier.station import AdmissionSelector, Route
 from courier.store import DeadLetter, Lane, Store, StoredParcel
 
 __all__ = ["BackendStore", "Faults", "Observable", "StoreFactory", "eventually", "matches_write"]
@@ -33,7 +33,7 @@ class Observable(Protocol):
     """Assertions read stored facts through these; the transport never calls them."""
 
     async def read(self, parcel_id: str) -> StoredParcel: ...
-    async def lane(self, resource: str) -> Lane | None: ...
+    async def lane(self, key: str) -> Lane | None: ...
     async def dead_letter(self, parcel_id: str) -> DeadLetter | None: ...
     async def set_held(self, parcel_id: str, *, held: bool) -> None: ...
 
@@ -50,7 +50,7 @@ class StoreFactory:
 
     def __call__(
         self,
-        resources: Mapping[Route, ResourceSelector],
+        resources: Mapping[Route, AdmissionSelector],
         *,
         descendant_limit: int | None = None,
     ) -> BackendStore:
@@ -97,17 +97,17 @@ class Faults:
             yield
 
     @contextmanager
-    def after_lane(self, resource: str) -> Generator[None]:
+    def after_lane(self, key: str) -> Generator[None]:
         """Fail the rebuilt projection of one lane."""
         if self.engine is not None:
-            with self._fail_statement("courier_lanes", resource):
+            with self._fail_statement("courier_lanes", key):
                 yield
             return
         project = resolve_name(_MEMORY_LANE)
 
-        def failing(state: object, lane_resource: str, deadline: datetime | None) -> None:
-            project(state, lane_resource, deadline)
-            if lane_resource == resource:
+        def failing(state: object, lane_key: str, resource: str) -> None:
+            project(state, lane_key, resource)
+            if lane_key == key:
                 raise OSError(_FAULT)
 
         with patch(_MEMORY_LANE, new=failing):

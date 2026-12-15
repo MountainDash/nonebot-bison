@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from courier.presets.sqlite_store.profile import apply_profile
 from courier.presets.sqlite_store.schema import install_schema
 from tests.stores import Faults, StoreFactory
 
@@ -18,6 +19,13 @@ async def sql_engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
         yield engine
     finally:
         await engine.dispose()
+
+
+@pytest.fixture
+def durable_engine(sql_engine: AsyncEngine) -> AsyncEngine:
+    """Apply the deployment profile before the host checks out its first connection."""
+    apply_profile(sql_engine)
+    return sql_engine
 
 
 @pytest.fixture(params=["memory", "sqlite"])

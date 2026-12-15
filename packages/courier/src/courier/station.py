@@ -1,4 +1,4 @@
-"""A station declares its input route and how new parcels select a resource."""
+"""A station declares its input route and how new parcels select their lane and resource."""
 
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Mapping, Set
 from dataclasses import dataclass, field
@@ -12,6 +12,7 @@ from .di import BoundCall, DependencyDispatcher, DependencyValidationError, Prep
 from .parcel import ErrorKind, Parcel, Waybill
 
 __all__ = [
+    "AdmissionSelector",
     "Credential",
     "FailureReason",
     "FanoutExceeded",
@@ -22,6 +23,7 @@ __all__ = [
     "ResourceSelector",
     "Route",
     "Routing",
+    "Selectors",
     "Station",
     "StationFailure",
     "Transient",
@@ -34,10 +36,22 @@ type _Target = Callable[..., Output | Awaitable[Output]]
 _NO_INTERVAL = timedelta(0)
 
 
+@dataclass(frozen=True, slots=True)
+class Selectors:
+    """Separate the order of work from the external limit shared by several lanes."""
+
+    resource: ResourceSelector
+    order_by: Callable[[Parcel], str]
+
+
+type AdmissionSelector = ResourceSelector | Selectors
+
+
 class _Options(TypedDict):
     channel: str
     resource: ResourceSelector
     kind: str
+    order_by: NotRequired[Callable[[Parcel], str] | None]
     side_effecting: NotRequired[bool]
     min_interval: NotRequired[timedelta]
 
@@ -188,11 +202,11 @@ class Registry:
     def __init__(self, dispatcher: DependencyDispatcher | None = None) -> None:
         self._di = dispatcher if dispatcher is not None else DependencyDispatcher()
         self._routes: dict[Route, Station] = {}
-        self._selectors: dict[Route, ResourceSelector] = {}
+        self._selectors: dict[Route, AdmissionSelector] = {}
         self._sealed = False
 
     @property
-    def resources(self) -> Mapping[Route, ResourceSelector]:
+    def resources(self) -> Mapping[Route, AdmissionSelector]:
         return MappingProxyType(self._selectors)
 
     @overload
@@ -209,11 +223,13 @@ class Registry:
         channel: str,
         resource: ResourceSelector,
         kind: str,
+        order_by: Callable[[Parcel], str] | None = None,
         side_effecting: bool = False,
         min_interval: timedelta = _NO_INTERVAL,
     ) -> _Registration | None:
         """Register directly or decorate a function without changing its identity or signature.
 
+        order_by selects the FIFO lane. Omit it to use the resource key for both purposes.
         Set side_effecting for an irreversible external result, such as a chat send.
         """
         if self._sealed:
@@ -226,6 +242,7 @@ class Registry:
                     fn,
                     channel=channel,
                     resource=resource,
+                    order_by=order_by,
                     kind=kind,
                     side_effecting=side_effecting,
                     min_interval=min_interval,
@@ -239,7 +256,7 @@ class Registry:
             raise ValueError(f"duplicate station address: {address}")
         route = Route(address, kind)
         self._routes[route] = Station(self._di.prepare(station), channel, min_interval, side_effecting)
-        self._selectors[route] = resource
+        self._selectors[route] = resource if order_by is None else Selectors(resource, order_by)
 
     def freeze(self) -> Mapping[Route, bool]:
         """Validate the declarations and freeze DI before recovering interrupted executions."""

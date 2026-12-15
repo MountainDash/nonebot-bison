@@ -24,7 +24,7 @@ class _Base(DeclarativeBase):
 class ParcelRow(_Base):
     __tablename__: str = "courier_parcels"
     __table_args__: tuple[Index, ...] = (
-        Index("courier_parcels_resource_seq", "resource", "seq"),
+        Index("courier_parcels_lane_seq", "lane", "seq"),
         Index("courier_parcels_budget_root", "budget_root_id"),
         Index("courier_parcels_phase", "phase"),
     )
@@ -32,6 +32,7 @@ class ParcelRow(_Base):
     id: Mapped[str] = mapped_column(primary_key=True)
     seq: Mapped[int] = mapped_column(unique=True)
     resource: Mapped[str] = mapped_column()
+    lane: Mapped[str] = mapped_column()
     # NULL when admission charged no descendant budget.
     budget_root_id: Mapped[str | None] = mapped_column()
     status: Mapped[str] = mapped_column()
@@ -42,13 +43,19 @@ class ParcelRow(_Base):
 class LaneRow(_Base):
     __tablename__: str = "courier_lanes"
 
-    resource: Mapped[str] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(primary_key=True)
+    resource: Mapped[str] = mapped_column()
     head: Mapped[str | None] = mapped_column()
-    # Belongs to the resource even when the lane has no head.
-    resource_available_at: Mapped[str | None] = mapped_column()
-    next_attempt_at: Mapped[str | None] = mapped_column()
+    parcel_due_at: Mapped[str | None] = mapped_column()
     attempt_count: Mapped[int] = mapped_column()
     last_failure: Mapped[str | None] = mapped_column()
+
+
+class ResourceRow(_Base):
+    __tablename__: str = "courier_resources"
+
+    resource: Mapped[str] = mapped_column(primary_key=True)
+    available_at: Mapped[str] = mapped_column()
 
 
 class DeadLetterRow(_Base):
@@ -73,6 +80,7 @@ class SchemaVersionRow(_Base):
 metadata: Final = _Base.metadata
 parcels: Final = metadata.tables[ParcelRow.__tablename__]
 lanes: Final = metadata.tables[LaneRow.__tablename__]
+resources: Final = metadata.tables[ResourceRow.__tablename__]
 dead_letters: Final = metadata.tables[DeadLetterRow.__tablename__]
 schema_version: Final = metadata.tables[SchemaVersionRow.__tablename__]
 

@@ -79,7 +79,7 @@ async def test_only_a_changed_projection_writes_the_existing_lane(sql_engine: As
     begun = await store.begin_attempt(first.id, now=_NOW)
     assert begun is not None and begun.receipt.state == Delivering(phase="executing")
     assert await store.waiting_heads() == ()
-    assert await store.lane("room") == Lane("room", None, first.id)
+    assert await store.lane("room") == Lane("room", "room", first.id)
     async with sql_engine.connect() as conn:
         assert (await conn.exec_driver_sql("SELECT head FROM lane_writes")).all() == []
 
@@ -87,11 +87,11 @@ async def test_only_a_changed_projection_writes_the_existing_lane(sql_engine: As
     due = _NOW + timedelta(seconds=5)
     retry = begun.receipt.model_copy(update={"state": Delivering(next_attempt_at=due)})
     _ = await store.settle(Settlement(begun.model_copy(update={"receipt": retry})))
-    assert await store.waiting_heads() == (WaitingHead("room", first.id, due),)
+    assert await store.waiting_heads() == (WaitingHead("room", "room", first.id, due),)
     resumed = await store.begin_attempt(first.id, now=due)
     assert resumed is not None
     _ = await store.settle(Settlement(_delivered(resumed)))
-    assert await store.waiting_heads() == (WaitingHead("room", following.id, None),)
+    assert await store.waiting_heads() == (WaitingHead("room", "room", following.id, None),)
     async with sql_engine.connect() as conn:
         writes = await conn.exec_driver_sql("SELECT head FROM lane_writes ORDER BY rowid")
         assert writes.scalars().all() == [first.id, following.id]
@@ -296,7 +296,7 @@ async def test_host_can_catch_a_late_settlement_fault_without_committing_childre
     assert (await store.read(parent.id)).parcel == begun
     assert await store.parcel_status([child.id]) == {child.id: None}
     assert await store.lane("out") is None
-    assert await store.lane("room") == Lane("room", None, parent.id)
+    assert await store.lane("room") == Lane("room", "room", parent.id)
 
 
 async def test_host_can_commit_after_failed_redelivery_without_claiming_the_dead_letter(
@@ -339,8 +339,8 @@ async def test_committed_lanes_survive_a_new_engine_with_their_order_and_deadlin
     second = create_async_engine(url)
     try:
         restarted = SQLiteStore(second, _RESOURCES)
-        assert await restarted.lane("room") == Lane("room", until, "b", until, 2, failure)
-        assert await restarted.waiting_heads() == (WaitingHead("room", "b", until),)
+        assert await restarted.lane("room") == Lane("room", "room", "b", until, 2, failure, resource_available_at=until)
+        assert await restarted.waiting_heads() == (WaitingHead("room", "room", "b", until),)
         assert await restarted.begin_attempt("b", now=until - timedelta(seconds=1)) is None
         resumed = await restarted.begin_attempt("b", now=until)
         assert resumed is not None and resumed.receipt.attempts == {_SEND.address: 2}

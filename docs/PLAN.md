@@ -25,7 +25,7 @@
 - **终态与重投**：`DEAD / DROPPED / CANCELLED` 不得混算；重投以 `retry_of / requeue_from / generation` 创建新预算根，按计划选择接入点并处理 artifact。
 - **顺序**：只承诺同一 Source、Subscription、`effective_revision` 内保序；扇出必须有序，in-flight 或结果不可知的发送不得误取消、误丢弃。
 - **身份**：轮询、稳定内容身份与独立游标分离；`content_hash` 排除执行血缘，同 ID 不同内容不得静默吞掉。
-- **资源**：resource 入队计算并冻结且不含 secret；`resource_available_at` 跨 head/重启保留；轮换只影响新根，重投才重算存量资源。
+- **资源**：信道键与资源键在入队时分别冻结且不含 secret；`resource_available_at` 跨 head/重启保留；轮换只影响新根，重投才重算存量资源。
 - **调度**：`merge_pending + next_poll_at` 同事务；成功、DEAD、删除 CANCELLED 与暂停 CANCELLED 分别处理，任何路径不形成扫描热循环。
 - **事务**：统一 settle；业务校验拒绝提交父 DEAD，存储失败全回滚；bison/courier 可共享 transaction 但不 join，外部副作用在事务外。
 - **运行与迁移**：p95 使用条件口径，通知区分生成/尝试/送达；`cutover_watermark` 与 `migration_skipped` 独立于运行游标和投递历史。
@@ -82,7 +82,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 15 | 为明确 SQLite 耐久边界建立部署档案（WAL、`synchronous=FULL`、busy timeout、短事务）及恢复测试 | 14 |
 | 16 | 为无跨 schema join 的对账实现批量 `parcel_status`，以及保留 `resource_available_at` 的 lane 重建测试 | 15 |
 | 16a | 为原轮询重试按失败变体约束资源与包裹延期，规定内容首次持久化时冻结订阅 | 16 |
-| 16b | 为避免无关来源互相阻塞，分离信道保序与资源节流，验证两后端、迁移和恢复 | 16a |
+| 16b | 为避免无关来源互相阻塞，分离信道保序与资源节流，验证两后端和恢复 | 16a |
 | **M3 — 可恢复的 RSS 垂直切片** | | |
 | 17 | 为隔离组件契约建立 `Component`、通用适配器、注册中心与组件资源所有权 | 16b |
 | 18 | 为冻结自然身份建立 Source / Destination / Subscription / Credential 模型、游标字段、初始 `effective_revision` 快照与唯一约束 | 17 |
@@ -92,7 +92,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 22 | 为提供无卡片兜底实现直通 Parser、`basic`（文字 + 动态原生媒体）与最终纯文本变体 | 21 |
 | 23 | 为崩溃安全发布产物实现内容寻址临时文件、原子 rename、artifact/ref 与同事务子包裹 | 22 |
 | 24 | 为回收产物实现基于 `parcel_status` 的周期对账、live ref 保留、孤儿宽限、容量背压与缺失告警 | 23 |
-| 25 | 为完成端到端投递实现 SAA Sender、按目的地有序扇出、发送前状态校验、Destination 暂停恢复唤醒及 timeout/disconnect/crash 的 `outcome_unknown` | 24 |
+| 25 | 为完成端到端投递实现 SAA Sender、按源、订阅、有效代际保序扇出、发送前状态校验、Destination 暂停恢复唤醒及 timeout/disconnect/crash 的 `outcome_unknown` | 24 |
 | 26 | 为限制恢复积压实现目的地 24h/200、仅选择未执行项的保留最新/`DROPPED`、执行中与提交中临时容量余量、竞态防护与恢复后聚合摘要 | 25 |
 | 27 | 为接入宿主实现启动校验、固定关闭资源顺序与首版 inspect 数据投影 | 26 |
 | 28 | 为验证最小可用形态执行 M3 端到端与恢复验收（只补验收，不夹带实现） | 27 |
@@ -190,7 +190,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 
 **产出**
 
-- 基于 SQLAlchemy Core 的 `SQLiteStore`、声明式 schema 和显式版本迁移，复用内存后端的运输语义。`resource_available_at` 持久化并跨 head/重启保留。
+- 基于 SQLAlchemy Core 的 `SQLiteStore`、声明式 schema、事务内建库与版本检查，复用内存后端的运输语义。`resource_available_at` 持久化并跨 head/重启保留。
 - 崩溃注入矩阵与批量 `parcel_status`。
 - **SQLite 部署档案**：WAL、`synchronous=FULL`、busy timeout、短事务；这些参数不进入跨 Store 通用契约。
 
@@ -203,6 +203,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 5. 重建 lane 不丢失 Receipt 中的退避、错误、尝试历史或独立 `resource_available_at`。
 6. `parcel_status(ids)` 无需跨 schema join 即可支撑外部对账。
 7. SQLite 部署档案验证已提交事务的恢复边界；进程 kill 测试不被表述为证明所有物理断电场景。
+8. 两源共享凭证，U1 退避时 U2 可以先执行。上游限制凭证时两者一起等。结算写入失败和恢复后分别核对资源期限与信道顺序。
 
 **停损条件**：任一 M1 语义在 SQLite 上变红，或崩溃矩阵出现父子分叉，不进入 M3。
 
@@ -228,7 +229,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 3. 停机 30 分钟后，上游仍可枚举的更新被补发；构造超出 RSS 快照容量的场景时，产生包含 Source 与时间范围的补抓缺口，不宣称绝对「停机不丢」。
 4. 连续产生多个过期轮询时只执行一次合并抓取；`merge_pending + next_poll_at` 在提交前后崩溃不分裂。成功且未暂停至多补一次，DEAD 与删除 CANCELLED 后按正常间隔等待并清空标记；暂停导致的 CANCELLED 包裹不复活，但标记冻结且恢复只补一次；连续失败与暂停/恢复测试均不出现热循环。
 5. 游标、去重、子包裹与父 settle 同事务；在提交前后崩溃不会出现「先去重后漏发」或无法解释的重复。
-6. 一个目的地错误 ID 或发送卡住时，在超时与重试边界内另一个目的地继续推进；同 Source/Subscription/初始 `effective_revision` 的顺序保持。分别注入 ambiguous send 的 timeout、disconnect、crash，平台可能已接受但本地结果不可知时进入 `outcome_unknown` 并按原代重入，不直接 DELIVERED/CANCELLED/DROPPED。
+6. 一个目的地错误 ID 或发送卡住时，在超时与重试边界内另一个目的地继续推进；同 Source/Subscription/初始 `effective_revision` 的顺序保持，同一群的另一源在资源可用时先发。分别注入 ambiguous send 的 timeout、disconnect、crash，平台可能已接受但本地结果不可知时进入 `outcome_unknown` 并按原代重入，不直接 DELIVERED/CANCELLED/DROPPED。
 7. 文件发布后、DB 提交前崩溃只留下可按宽限清理的孤儿；正常路径没有悬空引用。
 8. 暂停超过 7 天或死信等待重投时 live ref 不被年龄/LRU 删除；容量满且全为 live ref 时背压并告警；live 文件缺失形成 `artifact_missing` 事故。
 9. 第 201 条积压只把尚未开始执行的最老排队项转为 `DROPPED`，保留最新 200 条并记录 Source/Subscription/Destination/时间范围；send in-flight 与 `outcome_unknown` 不被选中。并发入队、开始执行与溢出扫描交错时，临时容量余量避免越界误删，条件状态迁移保证竞态安全；故障目的地不被强制发送提示。

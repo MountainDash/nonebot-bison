@@ -42,7 +42,7 @@ async def test_a_new_child_cannot_inherit_the_parents_execution(store: BackendSt
     assert await store.parcel_status([sibling.id, child.id]) == {sibling.id: None, child.id: None}
     assert await store.recover_interrupted({_RELAY: False, _SEND: True}) == ()
     _ = await store.enqueue(Parcel.new(id="next", address="send", kind="post", payload=resource))
-    assert await store.waiting_heads() == (WaitingHead(resource, "next", None),)
+    assert await store.waiting_heads() == (WaitingHead(resource, resource, "next", None),)
 
 
 async def test_an_existing_child_replay_never_replaces_its_execution_state(store: BackendStore) -> None:
@@ -52,7 +52,7 @@ async def test_an_existing_child_replay_never_replaces_its_execution_state(store
     replay = child.model_copy(update={"receipt": Receipt(state=Delivering(phase="executing"))})
     assert await store.settle(Settlement(_delivered(parent), (replay,))) == ParcelStatus(ReceiptStatus.DELIVERED)
     assert (await store.read(child.id)).parcel == child
-    assert await store.waiting_heads() == (WaitingHead("other", child.id, None),)
+    assert await store.waiting_heads() == (WaitingHead("other", "other", child.id, None),)
 
 
 @pytest.mark.parametrize("fold", [0, 1])

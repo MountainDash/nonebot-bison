@@ -2,7 +2,6 @@ import json
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from io import StringIO
-from typing import override
 from unittest.mock import patch
 
 import anyio
@@ -12,27 +11,18 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from courier import Courier
 from courier.events import DeliverySettled, Event, ExecutionRecovered
 from courier.parcel import Dead, Delivered, Delivering, Parcel, Receipt, ReceiptStatus
-from courier.presets.memory_store import MemoryStore
 from courier.station import Registry
 from courier.store import ParcelStatus, Settlement
+from tests.stores import StoreFactory
 
 
-async def test_instance_logs_report_only_committed_transport_facts_even_with_a_broken_sink() -> None:
+async def test_instance_logs_report_only_committed_transport_facts_even_with_a_broken_sink(
+    factory: StoreFactory,
+) -> None:
     secret = "secret-never-write-this"
     now = datetime(2030, 1, 1, tzinfo=UTC)
     calls: list[str] = []
-
-    class FailOneWrite(MemoryStore):
-        failed: bool = False
-
-        @override
-        async def settle(
-            self, settlement: Settlement[Parcel], *, connection: AsyncConnection | None = None
-        ) -> ParcelStatus:
-            if settlement.parcel.id == "flaky" and not self.failed:
-                self.failed = True
-                raise OSError(secret)
-            return await super().settle(settlement, connection=connection)
+    failed: list[bool] = []
 
     async def station(parcel: Parcel) -> Parcel | None:
         calls.append(parcel.id)
@@ -45,7 +35,23 @@ async def test_instance_logs_report_only_committed_transport_facts_even_with_a_b
 
     routes = Registry()
     routes.register("send", station, kind="post", channel="room", resource=lambda _: "room", side_effecting=True)
-    store = FailOneWrite(routes.resources)
+    store = factory(routes.resources)
+    begin_attempt = store.begin_attempt
+    settle = store.settle
+
+    async def stale_selection(parcel_id: str, *, now: datetime) -> Parcel | None:
+        if parcel_id == "flaky":
+            return None
+        return await begin_attempt(parcel_id, now=now)
+
+    async def fail_one_settle(
+        settlement: Settlement[Parcel], *, connection: AsyncConnection | None = None
+    ) -> ParcelStatus:
+        if settlement.parcel.id == "flaky" and not failed:
+            failed.append(True)
+            raise OSError(secret)
+        return await settle(settlement, connection=connection)
+
     original = Parcel.new(
         id="recovered",
         address="send",
@@ -76,7 +82,7 @@ async def test_instance_logs_report_only_committed_transport_facts_even_with_a_b
             observe=observe,
         )
         other = Courier(
-            MemoryStore({}), Registry(), logger=logger.bind(host="other"), automated=False, observe=other_events.append
+            factory({}), Registry(), logger=logger.bind(host="other"), automated=False, observe=other_events.append
         )
 
         async def step() -> None:
@@ -91,9 +97,10 @@ async def test_instance_logs_report_only_committed_transport_facts_even_with_a_b
                 await other.start(host)
                 await step()  # The recovered parent requested DELIVERED but its child has no route.
                 _ = await service.post(Parcel.new(id="flaky", address="send", kind="post", payload=secret))
-                with patch.object(store, "begin_attempt", return_value=None):
+                with patch.object(store, "begin_attempt", stale_selection):
                     await step()  # The selection no longer qualifies; the store does not say why.
-                await step()  # Store write fails, before a settlement event can be reported.
+                with patch.object(store, "settle", fail_one_settle):
+                    await step()  # Store write fails, before a settlement event can be reported.
                 assert observed == [ExecutionRecovered("recovered"), DeliverySettled("recovered", ReceiptStatus.DEAD)]
                 now += timedelta(seconds=5)
                 await step()

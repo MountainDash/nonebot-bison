@@ -1,13 +1,12 @@
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from unittest.mock import patch
 
 import pytest
 
 from courier.parcel import Delivered, Delivering, ErrorKind, Failure, Parcel, Receipt
-from courier.presets.memory_store import MemoryStore
 from courier.station import ResourceSelector, Route
 from courier.store import EnqueueOutcome, Settlement, StoreError, WaitingHead
+from tests.stores import Faults, StoreFactory
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 
@@ -20,8 +19,10 @@ def _deliver(parcel: Parcel) -> Parcel:
     return parcel.model_copy(update={"receipt": parcel.receipt.model_copy(update={"state": Delivered()})})
 
 
-async def test_begin_rechecks_selection_and_deadlines_before_publishing_an_isolated_execution() -> None:
-    store = MemoryStore({Route("send", "post"): lambda _: "shared"})
+async def test_begin_rechecks_selection_and_deadlines_before_publishing_an_isolated_execution(
+    factory: StoreFactory,
+) -> None:
+    store = factory({Route("send", "post"): lambda _: "shared"})
     due = NOW + timedelta(minutes=1)
     first = _parcel("first")
     second = _parcel("second", receipt=Receipt(route=("relay",), attempts={"relay": 2}))
@@ -63,24 +64,21 @@ async def test_begin_rechecks_selection_and_deadlines_before_publishing_an_isola
     assert retry.receipt.attempts == {"relay": 2}
 
 
-async def test_failed_execution_marker_is_not_visible_and_consumes_no_route_or_attempt() -> None:
-    store = MemoryStore({Route("send", "post"): lambda _: "shared"})
+async def test_failed_execution_marker_is_not_visible_and_consumes_no_route_or_attempt(
+    factory: StoreFactory, faults: Faults
+) -> None:
+    store = factory({Route("send", "post"): lambda _: "shared"})
     parcel = _parcel("p")
     _ = await store.enqueue(parcel)
     previous = await store.waiting_heads()
-    with (
-        patch("courier.presets.memory_store._State.project", side_effect=OSError("storage fault")),
-        pytest.raises(OSError),
-    ):
+    with faults.after_row(parcel.id), pytest.raises(OSError):
         _ = await store.begin_attempt(parcel.id, now=NOW)
     assert (await store.read(parcel.id)).parcel == parcel
     assert await store.waiting_heads() == previous
 
 
-async def test_recovery_is_atomic_sticky_and_restores_the_original_admission_order() -> None:
-    store = MemoryStore(
-        {Route(address, "post"): lambda p: p.waybill.address for address in ("send", "render", "parse")}
-    )
+async def test_recovery_is_atomic_sticky_and_restores_the_original_admission_order(factory: StoreFactory) -> None:
+    store = factory({Route(address, "post"): lambda p: p.waybill.address for address in ("send", "render", "parse")})
     a = _parcel("A")
     _ = await store.enqueue(a)
     await store.set_held(a.id, held=True)
@@ -128,12 +126,13 @@ async def test_recovery_is_atomic_sticky_and_restores_the_original_admission_ord
     assert resumed is not None and resumed.receipt.route == recovered.route and resumed.receipt.outcome_unknown
 
 
-async def test_memory_store_retains_a_registry_resource_view_but_snapshots_an_ordinary_mapping() -> None:
+async def test_a_registry_resource_view_is_live_and_an_ordinary_mapping_is_a_snapshot(
+    factory: StoreFactory,
+) -> None:
     selectors: dict[Route, ResourceSelector] = {}
-    live = MemoryStore(MappingProxyType(selectors))
-    copied = MemoryStore(selectors)
+    live = factory(MappingProxyType(selectors))
+    copied = factory(selectors)
     selectors[Route("send", "post")] = lambda _: "shared"
-    parcel = _parcel("p")
-    assert await live.enqueue(parcel) is EnqueueOutcome.ENQUEUED
+    assert await live.enqueue(_parcel("live")) is EnqueueOutcome.ENQUEUED
     with pytest.raises(StoreError):
-        _ = await copied.enqueue(parcel)
+        _ = await copied.enqueue(_parcel("copied"))

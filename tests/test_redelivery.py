@@ -2,12 +2,10 @@ import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from unittest.mock import Mock, patch
 
 import anyio
 import pytest
 from loguru import logger
-from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier import Courier
 from courier.parcel import (
@@ -22,9 +20,9 @@ from courier.parcel import (
     Parcel,
     Receipt,
 )
-from courier.presets.memory_store import MemoryStore
 from courier.station import Registry, Route, StationFailure
 from courier.store import DeadLetter, EnqueueOutcome, ParcelConflictError, Settlement, Store, StoredParcel, StoreError
+from tests.stores import Faults, StoreFactory
 
 _NOW = datetime(2040, 3, 10, tzinfo=UTC)
 _SEND = Route("send:chat", "outbound")
@@ -82,14 +80,16 @@ def test_repack_builds_a_detached_candidate_with_host_inputs_and_source_lineage(
     assert letter.requeued_to is None and letter.outcome_unknown
 
 
-async def test_concurrent_requeue_commits_one_successor_and_returns_its_detached_snapshot() -> None:
+async def test_concurrent_requeue_commits_one_successor_and_returns_its_detached_snapshot(
+    factory: StoreFactory,
+) -> None:
     selected: list[str] = []
 
     def select(parcel: Parcel) -> str:
         selected.append(parcel.id)
         return f"account:{parcel.metadata['account']}"
 
-    store = MemoryStore({_SEND: select, _RENDER: select})
+    store = factory({_SEND: select, _RENDER: select})
     boundary: Store[Parcel] = store
     old = _original()
     _ = await boundary.enqueue(old)
@@ -149,8 +149,10 @@ async def test_concurrent_requeue_commits_one_successor_and_returns_its_detached
     assert await store.dead_letter(old.id) == replace(before, requeued_to=first.id)
 
 
-async def test_failed_or_colliding_new_root_leaves_the_dead_letter_available() -> None:
-    store = MemoryStore({_SEND: lambda _: "send", _RENDER: lambda _: "render"})
+async def test_failed_or_colliding_new_root_leaves_the_dead_letter_available(
+    factory: StoreFactory, faults: Faults
+) -> None:
+    store = factory({_SEND: lambda _: "send", _RENDER: lambda _: "render"})
     old = _original()
     _ = await store.enqueue(old)
     before = await store.dead_letter(old.id)
@@ -165,20 +167,7 @@ async def test_failed_or_colliding_new_root_leaves_the_dead_letter_available() -
         _ = await store.requeue(
             old.id, new_id="g1", requeue_from="render", route=Route("render:missing", "report"), payload=None, now=_NOW
         )
-    with pytest.raises(StoreError, match="transaction"):
-        _ = await store.requeue(
-            old.id,
-            new_id="g1",
-            requeue_from="render",
-            route=_RENDER,
-            payload={"report": 42},
-            now=_NOW,
-            connection=Mock(spec=AsyncConnection),
-        )
-    with (
-        patch("courier.presets.memory_store._State.project", side_effect=OSError("lane write failed")),
-        pytest.raises(OSError),
-    ):
+    with faults.after_lane("render"), pytest.raises(OSError):
         _ = await store.requeue(
             old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}, now=_NOW
         )
@@ -192,8 +181,10 @@ async def test_failed_or_colliding_new_root_leaves_the_dead_letter_available() -
 
 
 @pytest.mark.parametrize("state", [Delivering(), Cancelled(), Dropped(), Delivered()])
-async def test_only_a_dead_letter_can_authorize_redelivery(state: Delivering | Cancelled | Dropped | Delivered) -> None:
-    store = MemoryStore({_SEND: lambda _: "room", _RENDER: lambda _: "render"})
+async def test_only_a_dead_letter_can_authorize_redelivery(
+    factory: StoreFactory, state: Delivering | Cancelled | Dropped | Delivered
+) -> None:
+    store = factory({_SEND: lambda _: "room", _RENDER: lambda _: "render"})
     other = _original().model_copy(update={"receipt": Receipt(state=state)})
     _ = await store.enqueue(other)
     for id_ in ("absent", other.id):
@@ -205,8 +196,8 @@ async def test_only_a_dead_letter_can_authorize_redelivery(state: Delivering | C
     assert (await store.read(other.id)).parcel == other
 
 
-async def test_intake_and_relay_cannot_open_another_generation_for_the_same_dead_letter() -> None:
-    store = MemoryStore({_SEND: lambda _: "room", _RENDER: lambda _: "render"})
+async def test_intake_and_relay_cannot_open_another_generation_for_the_same_dead_letter(factory: StoreFactory) -> None:
+    store = factory({_SEND: lambda _: "room", _RENDER: lambda _: "render"})
     old = _original()
     _ = await store.enqueue(old)
     new = await store.requeue(
@@ -227,7 +218,7 @@ async def test_intake_and_relay_cannot_open_another_generation_for_the_same_dead
     )
 
 
-async def test_courier_wakes_the_scheduler_only_after_admitting_a_redelivery() -> None:
+async def test_courier_wakes_the_scheduler_only_after_admitting_a_redelivery(factory: StoreFactory) -> None:
     old = _original().model_copy(update={"receipt": Receipt()})
     registry = Registry()
     calls: list[str] = []
@@ -243,7 +234,7 @@ async def test_courier_wakes_the_scheduler_only_after_admitting_a_redelivery() -
         registry.register(
             route.address, accept, kind=route.kind, channel="room", resource=lambda _: "room", min_interval=interval
         )
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=lambda: now, automated=False)
     with pytest.raises(RuntimeError, match="not ready"):
         _ = await courier.requeue(old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42})

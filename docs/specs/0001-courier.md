@@ -241,11 +241,13 @@ pacing 分三类，不得互相覆盖：
 
 1. 源级轮询间隔只修改 bison 的 `source.next_poll_at`。
 2. 资源级 `min_interval`、风控退避与资源相关 `Retry-After` 只修改该资源持久化的 `resource_available_at`。
-3. 站点对单个包裹的显式延期与默认失败退避只修改该包裹的 Receipt。
+3. 暂时失败时，`StationFailure(Transient(parcel_retry_after=timedelta(seconds=10)), outcome_unknown=False)` 指定单个包裹的最短等待。`Transient` 的两个延期字段均接受非负时长。包裹期限取默认退避（含 jitter）与该时长的较晚者，仍用原包裹、原投递代和剩余预算。`resource_retry_after` 指定共享资源的冷却。两项可分别省略或同时指定，独立计算，从本次调用结束计时，重试预算耗尽时仍须保留资源期限。
 
 成功路径使用资源画像声明的间隔与显式延期；失败路径使用重试公式。统一 jitter 由 courier 施加并受配置夹紧，但任何夹紧都不得违反上游 `Retry-After`。
 
-站点适配器用 `courier.station.StationFailure` 分别声明失败分类和本次外部结果。`outcome_unknown` 是必填关键字，表示本次请求是否有可能已经生效。平台确认拒绝请求并要求等待时，抛出 `StationFailure(ErrorKind.TRANSIENT, outcome_unknown=False, retry_after=timedelta(minutes=2))`。请求发出后等回执超时时，抛出 `StationFailure(ErrorKind.TRANSIENT, outcome_unknown=True) from exc`。等待连接池期间能确认尚未发送时填 `False`。`retry_after` 接受非负时长，只适用于 `TRANSIENT`。worker 将本次结果与历史标记取或。对于已进入的站点，执行期限到达、局部中断或裸超时与断连仍按登记的 `side_effecting` 判断。运输记录只保存安全的错误分类与说明。
+站点适配器用 `courier.station.StationFailure(reason, *, outcome_unknown)` 分别声明失败原因和本次外部结果。`FailureReason` 是 `Transient | Permanent | Credential | Routing | FanoutExceeded` 的封闭联合。各变体不可变，分别固定对应 `ErrorKind`，构造时无须传入分类。只有 `Transient` 携带 `resource_retry_after` 与 `parcel_retry_after`，其余变体无延期字段。worker 缩窄到 `Transient` 后读取延期，写入 Receipt 的 `Failure(kind, message)` 格式保持不变。
+
+`outcome_unknown` 是所有失败共有的必填关键字，表示本次请求是否有可能已经生效。平台确认拒绝请求并要求等待时，抛出 `StationFailure(Transient(resource_retry_after=timedelta(minutes=2)), outcome_unknown=False)`。请求发出后等回执超时时，抛出 `StationFailure(Transient(), outcome_unknown=True) from exc`。等待连接池期间能确认尚未发送时填 `False`。多步外部操作中，即使最终遇到凭证或永久错误，先前已发出请求的结果仍可能未知。worker 将本次结果与历史标记取或。对于已进入的站点，执行期限到达、局部中断或裸超时与断连仍按登记的 `side_effecting` 判断。运输记录只保存安全的错误分类与说明。
 
 `Courier(..., retry_jitter=timedelta(...))` 为包裹的 5s / 30s 退避增加零到配置上限之间的随机时长。默认上限为零。资源的 `Retry-After` 从本次调用结束计时，写入 `resource_available_at`。即使第三次调用耗尽预算，同资源的下一件也须等到该期限。实际到期取包裹与资源期限的较晚者。
 

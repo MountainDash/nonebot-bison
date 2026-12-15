@@ -1,10 +1,10 @@
 """A station declares its input route and how new parcels select a resource."""
 
 from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterable, Mapping, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from types import MappingProxyType
-from typing import NamedTuple, NotRequired, Protocol, Self, TypedDict, Unpack, final, overload
+from typing import Literal, NamedTuple, NotRequired, Protocol, Self, TypedDict, Unpack, final, overload
 
 from anyio import to_thread
 
@@ -12,13 +12,19 @@ from .di import BoundCall, DependencyDispatcher, DependencyValidationError, Prep
 from .parcel import ErrorKind, Parcel, Waybill
 
 __all__ = [
+    "Credential",
+    "FailureReason",
+    "FanoutExceeded",
     "InvalidStationOutput",
     "Output",
+    "Permanent",
     "Registry",
     "ResourceSelector",
     "Route",
+    "Routing",
     "Station",
     "StationFailure",
+    "Transient",
     "collect",
 ]
 
@@ -50,16 +56,70 @@ class Route(NamedTuple):
 
 
 @final
-class StationFailure(Exception):
-    """Report a classified failure and whether the external action might already have taken effect."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Transient:
+    """Independent minimum waits for the shared resource and the current parcel."""
 
-    def __init__(self, kind: ErrorKind, *, outcome_unknown: bool, retry_after: timedelta | None = None) -> None:
-        self.kind: ErrorKind = ErrorKind(kind)
+    kind: Literal[ErrorKind.TRANSIENT] = field(default=ErrorKind.TRANSIENT, init=False)
+    resource_retry_after: timedelta | None = None
+    parcel_retry_after: timedelta | None = None
+
+    def __post_init__(self) -> None:
+        for name, delay in (
+            ("resource_retry_after", self.resource_retry_after),
+            ("parcel_retry_after", self.parcel_retry_after),
+        ):
+            if delay is not None and delay < _NO_INTERVAL:
+                raise ValueError(f"{name} must be nonnegative")
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class Permanent:
+    kind: Literal[ErrorKind.PERMANENT] = field(default=ErrorKind.PERMANENT, init=False)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class Credential:
+    kind: Literal[ErrorKind.CREDENTIAL] = field(default=ErrorKind.CREDENTIAL, init=False)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class Routing:
+    kind: Literal[ErrorKind.ROUTING] = field(default=ErrorKind.ROUTING, init=False)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FanoutExceeded:
+    kind: Literal[ErrorKind.FANOUT_EXCEEDED] = field(default=ErrorKind.FANOUT_EXCEEDED, init=False)
+
+
+type FailureReason = Transient | Permanent | Credential | Routing | FanoutExceeded
+
+
+def _failure_reason(value: object) -> FailureReason:
+    """Validate dynamically typed callers at the exception boundary."""
+    if not isinstance(value, (Transient, Permanent, Credential, Routing, FanoutExceeded)):
+        raise TypeError("reason must be a station failure variant")
+    return value
+
+
+@final
+class StationFailure(Exception):
+    """Report a failure reason and whether this call's external action might already have taken effect."""
+
+    def __init__(
+        self,
+        reason: FailureReason,
+        *,
+        outcome_unknown: bool,
+    ) -> None:
+        self.reason: FailureReason = _failure_reason(reason)
         self.outcome_unknown: bool = outcome_unknown
-        if retry_after is not None and (self.kind is not ErrorKind.TRANSIENT or retry_after < timedelta(0)):
-            raise ValueError("retry_after requires a transient failure and a nonnegative delay")
-        self.retry_after: timedelta | None = retry_after
-        super().__init__(self.kind.value)
+        super().__init__(self.reason.kind.value)
 
 
 class InvalidStationOutput(ValueError):

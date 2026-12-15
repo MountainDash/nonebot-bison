@@ -54,7 +54,7 @@ class Enricher(Component[tuple[Report, RawPost], Report]):
 
 三种身份不得混用：
 
-1. **轮询身份**：`(source_id, scheduled_slot)`，只对齐一次调度执行及其崩溃重放。
+1. **轮询身份**：`(source_id, scheduled_slot)`，标识本轮首次执行、原包裹重试及其崩溃重放。
 2. **内容身份**：`(source_id, post_id, content_revision)`，是 Report 的稳定业务身份，不继承轮询 id。
 3. **投递身份**：在内容身份上加入订阅、渲染计划、目的地与投递代，保证重放安全，同时允许同一内容合法发往不同订阅。
 
@@ -62,7 +62,11 @@ Fetcher 优先使用上游编辑版本作为 `content_revision`；上游没有�
 
 每个 Report 是新的后代预算根，但保留指向轮询包裹的 `parent_id`。Report 的 `content_hash` 只覆盖稳定业务内容，不包含 `parent_id` 或轮询 id；跨轮询幂等重放保留首次 parent 作为审计。抓取批大小单独受限，不把整次轮询的所有动态塞进一个默认预算。
 
-渲染包裹可以按相同渲染计划聚合多个订阅；发送包裹必须显式携带 `subscription_id`、`destination_id` 与统一的 `effective_revision`。新订阅默认不补历史：轮询扇出使用当时的订阅集合快照，崩溃重放不得把后来新增的订阅偷偷加入。
+**每条内容首次持久化时冻结订阅。** 抓取入队时只冻结抓取计划和凭证。首次成功取得一个内容身份时，在首次持久化该内容的事务内，按订阅生效边界确定成员，固定配置及对应的 `effective_revision`。快照与内容身份、下游交接或明确死信一起提交，失败一起回滚。即使成员为空也保留观察记录。后续轮询去重、下游重试与崩溃重放不再扩充成员。暂停、删除与权限仍按 §6、§8 执行。
+
+新订阅默认不补历史。用可信的上游发布时间或可比较的订阅生效水位判断新旧，不能用首次入库时间代替发布时间。无法判定覆盖范围时报告缺口，避免静默补发存量。例如第 0 秒抓取失败，第 6 秒新增订阅，第 10 秒重试成功，新订阅可接收第 7 秒的新帖，不能接收第 5 秒的旧帖。第 11 秒新增的成员不能在重放时加入这份快照。
+
+渲染包裹可以按相同渲染计划聚合多个订阅。发送包裹必须显式携带 `subscription_id`、`destination_id` 与统一的 `effective_revision`。
 
 **游标与去重键都不能替代对方：** 去重防止重复，游标决定补抓从哪里继续。运行期游标只在对应内容已经成为耐久运输包裹或耐久死信后推进，并与这些写入共享事务。解析或富化死信已经被显式记录，因此不构成静默跳过。
 
@@ -126,7 +130,7 @@ Source 到期
 
 | 表 | 关键字段与不变量 |
 |---|---|
-| **source** | `id`、`line`、`fetcher_id`、`platform_key`、`display_name*`、`interval`、`next_poll_at`、`merge_pending`、`cursor`、`revision`、`enabled` |
+| **source** | `id`、`line`、`fetcher_id`、`platform_key`、`display_name*`、`interval`、`next_poll_at`、`merge_pending`、`latest_merged_slot`、`cursor`、`revision`、`enabled` |
 | **destination** | `id`、`adapter`、`native_id`、`sender`、`revision`、`paused` |
 | **subscription** | `id`、`source_id`、`destination_id`、`renderer_id`、`filters`、`config`、`revision`、`paused`、`created_at` |
 | **source_post** | `source_id`、`post_id`、`content_revision`、内容摘要、观察状态、首次见到时间 |
@@ -165,9 +169,11 @@ Source 到期
 
 推后 `next_poll_at` 与入队抓取包裹共享事务。事务内「先入队、再推后」只是固定写法，不提供额外崩溃保证；真正保证来自同一提交点、确定性轮询 id 与提交后唤醒。
 
-**每个 Source 至多一个未开始的抓取包裹。** 到期时发现已有 queued/in-flight，必须在一个事务中设置 `merge_pending=True` 并按源规则推后 `next_poll_at`，不碰内容游标；这样调度器不会反复选择同一个已经到期的 Source。
+**每个 Source 同时只保留一个未终结的常规轮询。** 暂时失败按原包裹重试，沿用轮询身份、抓取计划、凭证、投递代和剩余尝试预算。失败不推进内容游标。常规到期时若该源已有排队、退避或执行中的轮询，在同一事务内设置 `merge_pending=True` 并推后 `next_poll_at`，不再创建一份抓取包裹。
 
-当前 fetch 成功结算时，若 Source 仍 enabled 且 `merge_pending=True`，在同一事务中消费标记、入队至多一个合并轮询并写下一轮 `next_poll_at`；资源 `resource_available_at` 仍然生效。fetch 自身 `DEAD` 清除合并标记且不自动紧跟补抓，只按正常 `next_poll_at` 等待；删除导致的 `CANCELLED` 同样清除。暂停导致的 queued fetch `CANCELLED` 不复活该包裹，但 Source 保留并冻结合并标记，恢复后至多补一次。被合并的旧轮询不推进内容游标，也不代表真实抓取；合并只防请求风暴与扫描热循环，不是历史补抓算法。
+合并只消费成功请求已覆盖的需求。对能保证获取请求开始时最新内容的源，第 10 秒的重试可以覆盖第 5 秒的到期。若请求持续到第 16 秒，则第 15 秒产生的需求仍需保留。应记录最近一次合并的到期时刻以区分这两种情况。若上游有缓存或固定查询窗口，不能仅凭请求开始时间推断已覆盖。失败或回滚不得提前消费标记。
+
+当前 fetch 成功结算时，若 Source 仍 enabled，且扣除已覆盖的轮询后 `merge_pending=True`，在同一事务中消费标记、入队至多一个合并轮询并写下一轮 `next_poll_at`；资源 `resource_available_at` 仍然生效。fetch 自身 `DEAD` 清除合并标记且不自动紧跟补抓，只按正常 `next_poll_at` 等待；删除导致的 `CANCELLED` 同样清除。暂停导致的 queued fetch `CANCELLED` 不复活该包裹，但 Source 保留并冻结合并标记，恢复后至多补一次。被合并的旧轮询不推进内容游标，也不代表真实抓取；合并只防请求风暴与扫描热循环，不是历史补抓算法。
 
 Fetcher 必须声明补抓能力：
 

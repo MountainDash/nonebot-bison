@@ -20,7 +20,7 @@ from courier.parcel import (
     Parcel,
     Receipt,
 )
-from courier.station import Registry, Route, StationFailure
+from courier.station import Credential, Registry, Route, StationFailure
 from courier.store import DeadLetter, EnqueueOutcome, ParcelConflictError, Settlement, Store, StoredParcel, StoreError
 from tests.stores import Faults, StoreFactory
 
@@ -228,7 +228,7 @@ async def test_courier_wakes_the_scheduler_only_after_admitting_a_redelivery(fac
     async def accept(parcel: Parcel) -> None:
         calls.append(parcel.id)
         if parcel.waybill.address == _SEND.address:
-            raise StationFailure(ErrorKind.CREDENTIAL, outcome_unknown=False)
+            raise StationFailure(Credential(), outcome_unknown=False)
 
     for route in (_SEND, _RENDER):
         registry.register(

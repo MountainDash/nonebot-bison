@@ -11,7 +11,7 @@ from loguru import logger
 from courier import Courier
 from courier.di import DependencyDispatcher
 from courier.parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel, Receipt
-from courier.station import Registry, Route, StationFailure
+from courier.station import Credential, FanoutExceeded, Permanent, Registry, Route, Routing, StationFailure, Transient
 from tests.stores import StoreFactory
 
 
@@ -42,6 +42,69 @@ async def _step(service: Courier) -> None:
     await settled()
 
 
+async def test_only_the_original_poll_waits_for_its_local_retry_deadline(factory: StoreFactory) -> None:
+    clock, registry = _Clock(), Registry()
+    calls: list[tuple[str, int, int]] = []
+
+    @registry.register("fetch", kind="poll", channel="upstream", resource=lambda _: "credential")
+    async def fetch(parcel: Parcel) -> None:
+        calls.append((parcel.id, parcel.waybill.generation, parcel.receipt.attempts.get("fetch", 0)))
+        if len(calls) == 1:
+            raise StationFailure(Transient(parcel_retry_after=timedelta(seconds=10)), outcome_unknown=False)
+        if len(calls) == 2:
+            raise StationFailure(Transient(parcel_retry_after=timedelta(seconds=1)), outcome_unknown=False)
+
+    store = factory(registry.resources)
+    courier = Courier(store, registry, logger=logger, now=clock, automated=False)
+    async with _running(courier):
+        _ = await courier.post(Parcel.new(id="P0", address="fetch", kind="poll", payload=None))
+        for delay in (10, 30):
+            await _step(courier)
+            due = clock.now + timedelta(seconds=delay)
+            lane = await store.lane("credential")
+            assert lane is not None and lane.resource_available_at is None
+            assert await courier.next_due_at() == due
+            clock.now = due - timedelta(microseconds=1)
+            assert not await courier.dispatch_one()
+            clock.now = due
+        await _step(courier)
+    assert calls == [("P0", 0, 0), ("P0", 0, 1), ("P0", 0, 2)]
+    assert (await store.read("P0")).parcel.receipt.state == Delivered()
+
+
+def test_negative_parcel_retry_after_is_rejected() -> None:
+    with pytest.raises(ValueError, match="parcel_retry_after"):
+        _ = Transient(parcel_retry_after=timedelta(seconds=-1))
+
+
+@pytest.mark.parametrize("resource_delay", [None, timedelta(0), timedelta(seconds=10), timedelta(seconds=40)])
+@pytest.mark.parametrize("parcel_delay", [None, timedelta(0), timedelta(seconds=30)])
+async def test_transient_resource_and_parcel_delays_are_independently_optional(
+    factory: StoreFactory, resource_delay: timedelta | None, parcel_delay: timedelta | None
+) -> None:
+    clock, registry = _Clock(), Registry()
+
+    @registry.register("send", kind="post", channel="dest", resource=lambda _: "room")
+    async def send() -> None:
+        raise StationFailure(
+            Transient(resource_retry_after=resource_delay, parcel_retry_after=parcel_delay), outcome_unknown=False
+        )
+
+    store = factory(registry.resources)
+    courier = Courier(store, registry, logger=logger, now=clock, automated=False)
+    async with _running(courier):
+        _ = await courier.post(_parcel("p"))
+        await _step(courier)
+        due = clock.now + max(timedelta(seconds=5), parcel_delay or timedelta(0))
+        receipt = (await store.read("p")).parcel.receipt
+        assert receipt.state == Delivering(next_attempt_at=due)
+        assert receipt.attempts == {"send": 1} and not receipt.outcome_unknown
+        lane = await store.lane("room")
+        resource_due = clock.now + resource_delay if resource_delay else None
+        assert lane is not None and lane.resource_available_at == resource_due
+        assert await courier.next_due_at() == (due if resource_due is None else max(due, resource_due))
+
+
 @pytest.mark.parametrize(("jitter_seconds", "draw"), [(0, 0.5), (4, 0.0), (4, 0.9999999)])
 async def test_three_transient_calls_use_separate_parcel_and_resource_deadlines(
     factory: StoreFactory, jitter_seconds: int, draw: float
@@ -55,9 +118,7 @@ async def test_three_transient_calls_use_separate_parcel_and_resource_deadlines(
     def send(parcel: Parcel) -> None:
         calls.append(parcel.id)
         if parcel.id == "x:1":
-            raise StationFailure(
-                ErrorKind.TRANSIENT, outcome_unknown=False, retry_after=timedelta(seconds=next(limits))
-            )
+            raise StationFailure(Transient(resource_retry_after=timedelta(seconds=next(limits))), outcome_unknown=False)
 
     store = factory(registry.resources)
     courier = Courier(
@@ -98,18 +159,17 @@ async def test_three_transient_calls_use_separate_parcel_and_resource_deadlines(
     assert calls == [first.id, first.id, first.id, "y:1", "x:2"]
 
 
-@pytest.mark.parametrize(
-    "kind", [ErrorKind.PERMANENT, ErrorKind.CREDENTIAL, ErrorKind.ROUTING, ErrorKind.FANOUT_EXCEEDED]
-)
+@pytest.mark.parametrize("reason", [Permanent(), Credential(), Routing(), FanoutExceeded()])
+@pytest.mark.parametrize("outcome_unknown", [False, True])
 async def test_declared_terminal_failure_ends_the_generation_after_one_call(
-    factory: StoreFactory, kind: ErrorKind
+    factory: StoreFactory, reason: Permanent | Credential | Routing | FanoutExceeded, outcome_unknown: bool
 ) -> None:
     registry = Registry()
     secret = "private-provider-diagnostics"
 
     @registry.register("send", kind="post", channel="dest", resource=lambda _: "room", side_effecting=True)
     async def send() -> None:
-        raise StationFailure(kind, outcome_unknown=False) from ValueError(secret)
+        raise StationFailure(reason, outcome_unknown=outcome_unknown) from ValueError(secret)
 
     store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=_Clock(), automated=False)
@@ -119,8 +179,8 @@ async def test_declared_terminal_failure_ends_the_generation_after_one_call(
         assert await courier.next_due_at() is None
     letter = await store.dead_letter("p")
     assert letter is not None and letter.stage == Route("send", "post") and letter.attempt_count == 1
-    assert letter.last_failure is not None and letter.last_failure.kind == kind
-    assert secret not in repr(letter) and not letter.outcome_unknown
+    assert letter.last_failure is not None and letter.last_failure.kind == reason.kind
+    assert secret not in repr(letter) and letter.outcome_unknown is outcome_unknown
 
 
 @pytest.mark.parametrize("last_failure", [Failure(kind=ErrorKind.TRANSIENT, message="station timed out"), None])
@@ -271,8 +331,8 @@ async def test_translated_sdk_timeout_preserves_the_adapters_knowledge_of_the_se
     @registry.register("send", kind="post", channel="room", resource=lambda _: "room", side_effecting=True)
     async def send(parcel: Parcel) -> None:
         if parcel.receipt.attempts:
-            raise StationFailure(ErrorKind.CREDENTIAL, outcome_unknown=False)
-        raise StationFailure(ErrorKind.TRANSIENT, outcome_unknown=sent) from TimeoutError("private SDK details")
+            raise StationFailure(Credential(), outcome_unknown=False)
+        raise StationFailure(Transient(), outcome_unknown=sent) from TimeoutError("private SDK details")
 
     store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=clock, automated=False)
@@ -304,10 +364,8 @@ async def test_persisted_unregistered_route_dies_without_a_phantom_invocation(fa
     assert letter is not None and letter.last_failure is not None and letter.last_failure.kind is ErrorKind.ROUTING
 
 
-def test_retry_configuration_rejects_negative_delays_and_retry_after_on_a_final_failure(factory: StoreFactory) -> None:
-    with pytest.raises(ValueError, match="retry_after"):
-        _ = StationFailure(ErrorKind.TRANSIENT, outcome_unknown=False, retry_after=timedelta(seconds=-1))
-    with pytest.raises(ValueError, match="retry_after"):
-        _ = StationFailure(ErrorKind.CREDENTIAL, outcome_unknown=False, retry_after=timedelta(seconds=1))
+def test_retry_configuration_rejects_negative_resource_delay_and_jitter(factory: StoreFactory) -> None:
+    with pytest.raises(ValueError, match="resource_retry_after"):
+        _ = Transient(resource_retry_after=timedelta(seconds=-1))
     with pytest.raises(ValueError, match="retry_jitter"):
         _ = Courier(factory({}), Registry(), logger=logger, retry_jitter=timedelta(seconds=-1))

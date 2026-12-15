@@ -47,7 +47,8 @@ class Delivery:
         failure: Failure | None = None
         uncertain = False
         call: BoundCall[station.Output] | None = None
-        retry_after = _ZERO
+        resource_retry_after = _ZERO
+        parcel_retry_after = _ZERO
 
         if target is None:
             failure = Failure(kind=ErrorKind.ROUTING, message="unregistered station route")
@@ -74,9 +75,11 @@ class Delivery:
                 if call is None or not call.started:
                     raise
                 uncertain = error.outcome_unknown
-                failure = Failure(kind=error.kind, message=f"station reported {error.kind.value}")
-                if error.retry_after is not None:
-                    retry_after = error.retry_after
+                reason = error.reason
+                failure = Failure(kind=reason.kind, message=f"station reported {reason.kind.value}")
+                if isinstance(reason, station.Transient):
+                    resource_retry_after = reason.resource_retry_after or _ZERO
+                    parcel_retry_after = reason.parcel_retry_after or _ZERO
             except (TimeoutError, ConnectionError) as error:
                 if call is None or not call.started:
                     raise
@@ -89,8 +92,8 @@ class Delivery:
         finished_at = self._now()
         entered = call is not None and call.started
         if entered and target is not None:
-            retry_after = max(retry_after, target.min_interval)
-        available = finished_at + retry_after if retry_after else None
+            resource_retry_after = max(resource_retry_after, target.min_interval)
+        available = finished_at + resource_retry_after if resource_retry_after else None
         attempts = receipt.attempts.copy()
         if entered:
             attempts[address] = attempts.get(address, 0) + 1
@@ -102,7 +105,7 @@ class Delivery:
                 delay = _RETRY_DELAYS[attempts[address] - 1]
                 if self._retry_jitter:
                     delay += self._retry_jitter * random()
-                state = Delivering(next_attempt_at=finished_at + delay)
+                state = Delivering(next_attempt_at=finished_at + max(delay, parcel_retry_after))
         updated = receipt.model_copy(
             update={
                 "state": state,

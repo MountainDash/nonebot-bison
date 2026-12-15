@@ -353,6 +353,8 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 `parcel_status(ids)` 只投影 `receipt.state.status` 的五态标签，不展开运输阶段或失败详情。它提供批量状态对账，供 bison GC 使用，避免跨 schema join。运输事件可用于指标和日志，但 GC 的正确性不得依赖事件零丢失；周期状态对账才是兜底。
 
+一次对账只读一个快照。即使 ID 太多需要拆成多条查询，也不能拼出「父件已交付、同一次交接的子件尚不存在」的结果。传入 `connection` 时仍可读到该宿主事务自己的写入。更换数据库的部署档案时，跨语句查询须使用能保持事务级快照的隔离级别。
+
 ## 13. 启动与关闭
 
 统一的公开启动入口是 `await courier.start(host_tg)`；`host_tg` 是宿主已进入的 `anyio.abc.TaskGroup`。内部通过 `await host_tg.start(self._run)` 启动运输服务。只有注册校验成功并冻结、**中断恢复事务**已提交、调度与唯一 worker 已就绪，`_run` 才调用 `task_status.started()`；就绪前失败，`start` 向调用方抛出异常，不留下后台 worker。

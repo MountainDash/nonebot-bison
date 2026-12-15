@@ -19,7 +19,7 @@
 ## 硬约束（不可违反）
 
 1. **`courier` 不 import nonebot。** 有测试守着（`import courier` 之后 `sys.modules` 里不能有 `nonebot`）。见 [ADR 0001](docs/adr/0001-courier-has-no-nonebot-dependency.md)。
-2. **依赖白名单：`anyio`、`sqlalchemy`(Core)、`pydantic`、`loguru`。** 加任何其他运行时依赖都要先改规格与 ADR，不能顺手装。
+2. **依赖白名单：`anyio`、`sqlalchemy`（声明式定义表、Core 读写）、`pydantic`、`loguru`。** 加任何其他运行时依赖都要先改规格与 ADR，不能顺手装。
 3. **`Parcel` / `Receipt` 的全部字段必须能 `json` 往返。** 事件、锁、连接、任何运行时对象都不许进包裹。
 4. **不做以吞吐为理由的优化。** 规模基线是 10 源 / 200 订阅 / 50 目的地 / <500 条每天（见 specs/README 的约束基线）。
 5. **不跨 schema join。** courier 的表归 courier，bison 的表归 bison，共用 engine 但互不查询。
@@ -103,7 +103,7 @@ PR 描述里必须有这五行：
 | 不要 | 原因 |
 |---|---|
 | 多进程 / 分布式运输器 | 非目标，接口已留口子 |
-| ORM（SQLAlchemy 只用 Core） | 队列查询是十条显式 SQL |
+| 用 ORM Session 或关系加载执行运输读写 | 队列查询与写入使用显式 Core 语句 |
 | Alembic（M2 之前） | 表稳定后再引 |
 | entry points 发现子包 | 会是第二套发现机制 |
 | 旧 admin 的 API 形状 | 16 条路由全绑旧模型 |

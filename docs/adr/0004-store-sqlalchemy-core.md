@@ -1,8 +1,12 @@
 # SQLAlchemy Core、共享事务与后端耐久契约
 
-courier 定义 `Store` Protocol，自带实现基于 SQLAlchemy 2.0 async **Core**（不用 ORM），`AsyncEngine` 由宿主注入。courier 与 bison 各自拥有自己的表和迁移，不共享 schema、互不 join；两者可以在同一个 SQLAlchemy connection/transaction 中完成一次业务原子写入。
+courier 定义 `Store` Protocol。持久化实现接收宿主注入的 `AsyncEngine`，通过 SQLAlchemy 2.0 async **Core** 读写数据库。courier 与 bison 各自拥有自己的表和迁移，不跨 schema join。两者可以在同一个 SQLAlchemy connection/transaction 中完成一次业务原子写入。
 
-**注入的是宿主手中那一个运行时（显式分配器原则）。** courier 用到数据库的地方一律显式要求注入：交进来的必须是宿主（bison 及其 orm 工具链）自己管理的那一个 `AsyncEngine`；courier 永不创建 engine、不提供默认 engine、不自带连接池，实现构造签名里 engine 是必填参数。类型面直接锚定 SQLAlchemy 的公开对象（`AsyncEngine` / `AsyncConnection`），不另造更窄的包装接口——正因为 bison 与 courier 类型同源，「同一运行时、统一管理」才在类型上可见；多一层包装只会把这份同源性藏起来。任何具体数据库（sqlite / pgsql / …）都不写死：Protocol 与实现不得出现方言名、连接串或 journal 参数，方言由被注入的 engine 决定。
+**用声明类定义表，用 Core 执行读写。** 每张表的列、约束和索引只在 `DeclarativeBase` 的子类中声明一次。首次安装时，同一份 `MetaData` 生成 DDL，Store 查询使用其中的 `Table` 对象。声明类只描述库表，包裹和凭据继续使用领域模型。已有数据库按记录的版本打开，表结构变更须显式迁移。
+
+**首版持久化只支持 SQLite。** `Store` 协议保持方言无关。内建的 `SQLiteStore` 可以使用 SQLite 的事务、锁和快照机制，按 SQLite 部署档案验收。进程内的 `MemoryStore` 继续用于无需持久化的场景。只有出现具体需求时才增加其他数据库后端，各后端须通过同一套运输语义测试和各自的恢复矩阵。
+
+**宿主拥有数据库运行时。** bison 与 courier 共用宿主管理的 SQLite `AsyncEngine` 和连接池。需要共同提交时，宿主显式传递同一事务的 `AsyncConnection`。courier 不创建 engine、不提供默认连接串、不另开数据库。宿主提供不支持的方言时，建表和装配都应明确拒绝。
 
 **每次站点结果都必须统一原子结算。** 父 Receipt、信道 head 推进、全部子包裹与去重、下一跳或重试时间、终态与死信记录必须在同一事务中提交。业务校验拒绝时丢弃全部输出，但提交父 DEAD 与 head 推进；存储/系统失败才整体回滚并保持 head。网络请求、渲染和聊天发送等外部副作用不得放进这个数据库事务；运行时唤醒只能在提交成功后发出。
 
@@ -12,8 +16,9 @@ bison 的源调度、内容去重、游标推进与 courier 入队需要原子�
 
 ## Considered Options
 
-- **裸 `sqlite3` / `aiosqlite`**：少一个依赖，但会形成两套连接、事务与迁移基础设施。
-- **SQLAlchemy ORM**：队列操作是少量显式 SQL，ORM 只带来 session 生命周期、身份映射与懒加载的样板。
+- **一个实现适配任意 SQL 方言**：SQLAlchemy 能复用查询表达式，各数据库的写锁、快照和崩溃恢复仍需分别设计和验收。首版只为 SQLite 做这份承诺。
+- **裸 `sqlite3` / `aiosqlite`**：会形成两套连接、事务与迁移基础设施。
+- **用 ORM Session 持久化对象**：队列操作是少量显式 SQL，Session 会引入额外的生命周期、身份映射与懒加载。
 - **只做内存实现**：直接丢失重启恢复能力。
 - **各包独立提交**：会在父结算与子入队、游标推进与内容入队之间留下崩溃分叉。
 - **把跨 schema join 当作组合方式**：破坏包边界；这里需要的是共同提交，不是关系查询。

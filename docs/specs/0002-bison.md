@@ -2,6 +2,8 @@
 
 依赖 NoneBot（[ADR 0001](../adr/0001-courier-has-no-nonebot-dependency.md)）。bison 负责业务身份、组件装配、抓取补发、订阅生命周期、配置、渲染与发送；courier 只负责通用运输。
 
+首版 bison 只支持 SQLite 文件库。业务表与 courier 的运输表使用宿主提供的同一 SQLite `AsyncEngine`。需要原子写入时共用同一个 `AsyncConnection`，由宿主提交或回滚。宿主仅配置了其他数据库时，装配须明确报错，不自动另建 SQLite 文件。
+
 ## 1. 组件模型
 
 **五类组件，一个通用适配器。** 组件作者不写 courier 的面单、地址、资源键、血缘或 `next_attempt_at`。

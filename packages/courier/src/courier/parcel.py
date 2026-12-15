@@ -18,6 +18,7 @@ from pydantic import (
     JsonValue,
     NonNegativeInt,
     TypeAdapter,
+    field_validator,
     model_validator,
 )
 
@@ -142,6 +143,12 @@ class Waybill(_WireModel):
     requeue_from: _NonEmptyStr | None = None
     generation: NonNegativeInt = 0
     created_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("created_at")
+    @classmethod
+    def _creation_instant(cls, value: datetime) -> datetime:
+        # Local wall times can repeat. JSON carries the offset, but not the zone or fold.
+        return value.astimezone(UTC)
 
     @model_validator(mode="after")
     def _validate_redelivery_generation(self) -> Self:

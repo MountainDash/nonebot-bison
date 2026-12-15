@@ -264,6 +264,9 @@ class MemoryStore(Store[Parcel]):
             except ValueError:
                 # Wire validation and serialization errors may contain payload values; don't copy them to a dead letter.
                 return Failure(kind=ErrorKind.PERMANENT, message=f"output {position}: invalid parcel data")
+            state = snapshot.receipt.state
+            if isinstance(state, Delivering) and state.phase == "executing":
+                return Failure(kind=ErrorKind.PERMANENT, message=f"output {position}: new child cannot be executing")
             waybill = snapshot.waybill
             if waybill.parent_id not in (None, parent.id) or waybill.root_id not in (child.id, parent.waybill.root_id):
                 return Failure(kind=ErrorKind.ROUTING, message=f"output {position}: inconsistent lineage")

@@ -274,6 +274,7 @@ class Courier:
                     if parcel is None:
                         self._log.debug("selection_not_started", parcel_id=head.parcel_id, resource=resource)
                         continue
+                    await checkpoint_if_cancelled()
                     self._log.debug(
                         "execution_started",
                         parcel_id=parcel.id,

@@ -23,3 +23,13 @@ async def transaction_started(connection: AsyncConnection) -> bool:
 async def ensure_transaction_started(connection: AsyncConnection) -> None:
     if not await transaction_started(connection):
         _ = await connection.exec_driver_sql("BEGIN")
+
+
+async def reserve_writer(connection: AsyncConnection) -> None:
+    """Acquire SQLite's writer before reading state used to decide a write."""
+    if not await transaction_started(connection):
+        _ = await connection.exec_driver_sql("BEGIN IMMEDIATE")
+        return
+    # A host or PEP 249 driver may already have begun a deferred transaction.
+    # SQLite cannot nest BEGIN IMMEDIATE. A zero-row write upgrades it without firing row triggers.
+    _ = await connection.exec_driver_sql("UPDATE courier_parcels SET seq = seq WHERE 0")

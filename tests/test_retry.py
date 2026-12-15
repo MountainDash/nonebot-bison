@@ -11,8 +11,8 @@ from loguru import logger
 from courier import Courier
 from courier.di import DependencyDispatcher
 from courier.parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel, Receipt
-from courier.presets.memory_store import MemoryStore
 from courier.station import Registry, Route, StationFailure
+from tests.stores import StoreFactory
 
 
 @dataclass
@@ -44,7 +44,7 @@ async def _step(service: Courier) -> None:
 
 @pytest.mark.parametrize(("jitter_seconds", "draw"), [(0, 0.5), (4, 0.0), (4, 0.9999999)])
 async def test_three_transient_calls_use_separate_parcel_and_resource_deadlines(
-    jitter_seconds: int, draw: float
+    factory: StoreFactory, jitter_seconds: int, draw: float
 ) -> None:
     clock = _Clock()
     calls: list[str] = []
@@ -59,7 +59,7 @@ async def test_three_transient_calls_use_separate_parcel_and_resource_deadlines(
                 ErrorKind.TRANSIENT, outcome_unknown=False, retry_after=timedelta(seconds=next(limits))
             )
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     courier = Courier(
         store, registry, logger=logger, now=clock, automated=False, retry_jitter=timedelta(seconds=jitter_seconds)
     )
@@ -101,7 +101,9 @@ async def test_three_transient_calls_use_separate_parcel_and_resource_deadlines(
 @pytest.mark.parametrize(
     "kind", [ErrorKind.PERMANENT, ErrorKind.CREDENTIAL, ErrorKind.ROUTING, ErrorKind.FANOUT_EXCEEDED]
 )
-async def test_declared_terminal_failure_ends_the_generation_after_one_call(kind: ErrorKind) -> None:
+async def test_declared_terminal_failure_ends_the_generation_after_one_call(
+    factory: StoreFactory, kind: ErrorKind
+) -> None:
     registry = Registry()
     secret = "private-provider-diagnostics"
 
@@ -109,7 +111,7 @@ async def test_declared_terminal_failure_ends_the_generation_after_one_call(kind
     async def send() -> None:
         raise StationFailure(kind, outcome_unknown=False) from ValueError(secret)
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=_Clock(), automated=False)
     async with _running(courier):
         _ = await courier.post(_parcel("p"))
@@ -123,6 +125,7 @@ async def test_declared_terminal_failure_ends_the_generation_after_one_call(kind
 
 @pytest.mark.parametrize("last_failure", [Failure(kind=ErrorKind.TRANSIENT, message="station timed out"), None])
 async def test_already_exhausted_head_settles_without_touching_the_station_or_delaying_the_next_head(
+    factory: StoreFactory,
     last_failure: Failure | None,
 ) -> None:
     calls: list[str] = []
@@ -132,7 +135,7 @@ async def test_already_exhausted_head_settles_without_touching_the_station_or_de
     async def send(parcel: Parcel) -> None:
         calls.append(parcel.id)
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     clock = _Clock()
     courier = Courier(store, registry, logger=logger, now=clock, automated=False)
     async with _running(courier):
@@ -153,7 +156,7 @@ async def test_already_exhausted_head_settles_without_touching_the_station_or_de
     assert calls == ["next"]
 
 
-async def test_timeout_during_dependency_preparation_leaves_the_attempt_unsettled() -> None:
+async def test_timeout_during_dependency_preparation_leaves_the_attempt_unsettled(factory: StoreFactory) -> None:
     entered, factory_started = anyio.Event(), anyio.Event()
     di = DependencyDispatcher()
 
@@ -169,7 +172,7 @@ async def test_timeout_during_dependency_preparation_leaves_the_attempt_unsettle
     async def send(_account: str) -> None:
         entered.set()
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=_Clock(), delivery_timeout=0.05, automated=False)
     async with _running(courier):
         _ = await courier.post(_parcel("p"))
@@ -203,7 +206,7 @@ async def test_bound_calls_track_entry_independently() -> None:
         await first.invoke()
 
 
-async def test_waiting_for_thread_capacity_does_not_start_a_sync_station() -> None:
+async def test_waiting_for_thread_capacity_does_not_start_a_sync_station(factory: StoreFactory) -> None:
     calls: list[str] = []
     registry = Registry()
 
@@ -211,7 +214,7 @@ async def test_waiting_for_thread_capacity_does_not_start_a_sync_station() -> No
     def send(parcel: Parcel) -> None:
         calls.append(parcel.id)
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, automated=False, delivery_timeout=0.05)
     limiter = anyio.to_thread.current_default_thread_limiter()
     previous = limiter.total_tokens
@@ -229,6 +232,7 @@ async def test_waiting_for_thread_capacity_does_not_start_a_sync_station() -> No
 
 @pytest.mark.parametrize("side_effecting", [False, True])
 async def test_disconnect_unknown_outcome_follows_station_declaration_through_a_successful_retry(
+    factory: StoreFactory,
     side_effecting: bool,
 ) -> None:
     calls = 0
@@ -242,7 +246,7 @@ async def test_disconnect_unknown_outcome_follows_station_declaration_through_a_
         if calls == 1:
             raise ConnectionResetError("private upstream url")
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=clock, automated=False)
     async with _running(courier):
         _ = await courier.post(_parcel("p"))
@@ -259,7 +263,9 @@ async def test_disconnect_unknown_outcome_follows_station_declaration_through_a_
 
 
 @pytest.mark.parametrize("sent", [False, True], ids=["connection-pool", "awaiting-ack"])
-async def test_translated_sdk_timeout_preserves_the_adapters_knowledge_of_the_send(sent: bool) -> None:
+async def test_translated_sdk_timeout_preserves_the_adapters_knowledge_of_the_send(
+    factory: StoreFactory, sent: bool
+) -> None:
     registry, clock = Registry(), _Clock()
 
     @registry.register("send", kind="post", channel="room", resource=lambda _: "room", side_effecting=True)
@@ -268,7 +274,7 @@ async def test_translated_sdk_timeout_preserves_the_adapters_knowledge_of_the_se
             raise StationFailure(ErrorKind.CREDENTIAL, outcome_unknown=False)
         raise StationFailure(ErrorKind.TRANSIENT, outcome_unknown=sent) from TimeoutError("private SDK details")
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=clock, automated=False)
     async with _running(courier):
         _ = await courier.post(_parcel("p"))
@@ -285,8 +291,8 @@ async def test_translated_sdk_timeout_preserves_the_adapters_knowledge_of_the_se
     assert "private SDK details" not in repr(first) and "private SDK details" not in repr(letter)
 
 
-async def test_persisted_unregistered_route_dies_without_a_phantom_invocation() -> None:
-    store = MemoryStore({Route("send", "post"): lambda _: "room"})
+async def test_persisted_unregistered_route_dies_without_a_phantom_invocation(factory: StoreFactory) -> None:
+    store = factory({Route("send", "post"): lambda _: "room"})
     courier = Courier(store, Registry(), logger=logger, automated=False)
     parcel = _parcel("no-station")
     async with _running(courier):
@@ -298,10 +304,10 @@ async def test_persisted_unregistered_route_dies_without_a_phantom_invocation() 
     assert letter is not None and letter.last_failure is not None and letter.last_failure.kind is ErrorKind.ROUTING
 
 
-def test_retry_configuration_rejects_negative_delays_and_retry_after_on_a_final_failure() -> None:
+def test_retry_configuration_rejects_negative_delays_and_retry_after_on_a_final_failure(factory: StoreFactory) -> None:
     with pytest.raises(ValueError, match="retry_after"):
         _ = StationFailure(ErrorKind.TRANSIENT, outcome_unknown=False, retry_after=timedelta(seconds=-1))
     with pytest.raises(ValueError, match="retry_after"):
         _ = StationFailure(ErrorKind.CREDENTIAL, outcome_unknown=False, retry_after=timedelta(seconds=1))
     with pytest.raises(ValueError, match="retry_jitter"):
-        _ = Courier(MemoryStore({}), Registry(), logger=logger, retry_jitter=timedelta(seconds=-1))
+        _ = Courier(factory({}), Registry(), logger=logger, retry_jitter=timedelta(seconds=-1))

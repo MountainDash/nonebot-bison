@@ -1,6 +1,6 @@
 import threading
 from collections.abc import Mapping
-from typing import override
+from unittest.mock import patch
 
 import anyio
 import pytest
@@ -8,8 +8,8 @@ from loguru import logger
 
 from courier import Courier
 from courier.parcel import Delivered, Delivering, Parcel
-from courier.presets.memory_store import MemoryStore
 from courier.station import Registry, Route
+from tests.stores import StoreFactory
 
 
 def _parcel(id_: str) -> Parcel:
@@ -17,7 +17,9 @@ def _parcel(id_: str) -> Parcel:
 
 
 @pytest.mark.parametrize("automated", [True, False])
-async def test_close_drains_current_delivery_rejects_intake_and_preserves_host(automated: bool) -> None:
+async def test_close_drains_current_delivery_rejects_intake_and_preserves_host(
+    factory: StoreFactory, automated: bool
+) -> None:
     entered, finish = anyio.Event(), anyio.Event()
     calls: list[str] = []
     routes = Registry()
@@ -28,7 +30,7 @@ async def test_close_drains_current_delivery_rejects_intake_and_preserves_host(a
         entered.set()
         await finish.wait()
 
-    store = MemoryStore(routes.resources)
+    store = factory(routes.resources)
     service = Courier(store, routes, logger=logger, automated=automated)
     closed: list[bool] = []
 
@@ -73,7 +75,7 @@ async def test_close_drains_current_delivery_rejects_intake_and_preserves_host(a
     assert closed == [True, True]
 
 
-async def test_close_deadline_cancels_the_delivery_and_joins_its_shielded_cleanup() -> None:
+async def test_close_deadline_cancels_the_delivery_and_joins_its_shielded_cleanup(factory: StoreFactory) -> None:
     entered, cleaning, release, exited, closed = (anyio.Event() for _ in range(5))
     routes = Registry()
 
@@ -92,7 +94,7 @@ async def test_close_deadline_cancels_the_delivery_and_joins_its_shielded_cleanu
         async with anyio.create_task_group() as group:
             _ = group.start_soon(child)
 
-    store = MemoryStore(routes.resources)
+    store = factory(routes.resources)
     service = Courier(store, routes, logger=logger, drain_timeout=0.01)
 
     async def close() -> None:
@@ -117,7 +119,7 @@ async def test_close_deadline_cancels_the_delivery_and_joins_its_shielded_cleanu
     assert await store.dead_letter("x") is None
 
 
-async def test_close_waits_for_a_running_sync_target_even_with_zero_grace() -> None:
+async def test_close_waits_for_a_running_sync_target_even_with_zero_grace(factory: StoreFactory) -> None:
     entered, exited, closed = anyio.Event(), threading.Event(), anyio.Event()
     release = threading.Event()
     routes = Registry()
@@ -128,7 +130,7 @@ async def test_close_waits_for_a_running_sync_target_even_with_zero_grace() -> N
         assert release.wait(3)
         exited.set()
 
-    store = MemoryStore(routes.resources)
+    store = factory(routes.resources)
     service = Courier(store, routes, logger=logger, drain_timeout=0)
 
     async def close() -> None:
@@ -151,22 +153,22 @@ async def test_close_waits_for_a_running_sync_target_even_with_zero_grace() -> N
     assert (await store.read("x")).parcel.receipt.state == Delivering(phase="executing")
 
 
-async def test_close_before_readiness_is_terminal_and_joins_startup() -> None:
+async def test_close_before_readiness_is_terminal_and_joins_startup(factory: StoreFactory) -> None:
     recovering, exited = anyio.Event(), anyio.Event()
+    stuck = factory({})
+    recover_interrupted = stuck.recover_interrupted
 
-    class RecoveringStore(MemoryStore):
-        @override
-        async def recover_interrupted(self, side_effecting_by_route: Mapping[Route, bool]) -> tuple[str, ...]:
-            recovering.set()
-            try:
-                await anyio.Event().wait()
-                return ()
-            finally:
-                exited.set()
+    async def recover(side_effecting_by_route: Mapping[Route, bool]) -> tuple[str, ...]:
+        recovering.set()
+        try:
+            await anyio.Event().wait()
+            return await recover_interrupted(side_effecting_by_route)
+        finally:
+            exited.set()
 
-    service = Courier(RecoveringStore({}), Registry(), logger=logger)
-    fresh = Courier(MemoryStore({}), Registry(), logger=logger)
-    with anyio.fail_after(4):
+    fresh = Courier(factory({}), Registry(), logger=logger)
+    with patch.object(stuck, "recover_interrupted", recover), anyio.fail_after(4):
+        service = Courier(stuck, Registry(), logger=logger)
         async with anyio.create_task_group() as host:
 
             async def startup() -> None:

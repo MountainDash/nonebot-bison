@@ -42,7 +42,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["courier", "bison"]
+known-first-party = ["courier", "bison", "tests"]
 
 [tool.ruff.format]
 quote-style = "double"

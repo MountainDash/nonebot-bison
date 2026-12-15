@@ -1,14 +1,12 @@
+from dataclasses import replace
 from datetime import UTC, datetime
-from pkgutil import resolve_name
-from unittest.mock import Mock, patch
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier.parcel import Cancelled, Dead, Delivered, Delivering, Dropped, ErrorKind, Failure, Parcel, Receipt
-from courier.presets.memory_store import MemoryStore
 from courier.station import Route
-from courier.store import DeadLetter, ParcelStatus, ReceiptStatus, Settlement, Store, StoredParcel, StoreError
+from courier.store import ParcelStatus, ReceiptStatus, Settlement, Store, StoredParcel, StoreError
+from tests.stores import BackendStore, Faults, StoreFactory
 
 
 def _parcel(id_: str, *, address: str = "relay", kind: str = "post", receipt: Receipt | None = None) -> Parcel:
@@ -19,16 +17,18 @@ def _with_receipt(parcel: Parcel, receipt: Receipt) -> Parcel:
     return parcel.model_copy(update={"receipt": receipt})
 
 
-def _store() -> MemoryStore:
-    return MemoryStore({Route("relay", "post"): lambda _: "source", Route("send", "report"): lambda _: "out"})
+def _store(factory: StoreFactory) -> BackendStore:
+    return factory({Route("relay", "post"): lambda _: "source", Route("send", "report"): lambda _: "out"})
 
 
 def _children(count: int = 7) -> tuple[Parcel, ...]:
     return tuple(_parcel(f"c{i}", address="send", kind="report") for i in range(1, count + 1))
 
 
-async def test_settlement_publishes_parent_with_ordered_children_but_never_rewrites_a_replay() -> None:
-    store = _store()
+async def test_settlement_publishes_parent_with_ordered_children_but_never_rewrites_a_replay(
+    factory: StoreFactory,
+) -> None:
+    store = _store(factory)
     boundary: Store[Parcel] = store
     parent, follower = _parcel("first"), _parcel("next")
     children = _children()[:2]
@@ -53,8 +53,8 @@ async def test_settlement_publishes_parent_with_ordered_children_but_never_rewri
     assert lane is not None and lane.head == children[1].id
 
 
-async def test_dead_child_does_not_undo_the_handoff_or_stop_its_sibling() -> None:
-    store = MemoryStore(
+async def test_dead_child_does_not_undo_the_handoff_or_stop_its_sibling(factory: StoreFactory) -> None:
+    store = factory(
         {
             Route("relay", "post"): lambda _: "source",
             Route("send", "report"): lambda p: f"dest:{p.metadata['destination']}",
@@ -92,8 +92,42 @@ async def test_dead_child_does_not_undo_the_handoff_or_stop_its_sibling() -> Non
     assert (await store.read(parent.id)).parcel == handoff
 
 
-async def test_seventh_output_conflicts_with_stored_parcel_and_rejects_the_entire_batch() -> None:
-    store = _store()
+async def test_settlement_audits_a_child_produced_dead_and_allows_its_redelivery(factory: StoreFactory) -> None:
+    store = _store(factory)
+    parent = _parcel("parent")
+    stage = Route("send", "report")
+    failure = Failure(kind=ErrorKind.PERMANENT, message="destination unavailable")
+    child = _parcel(
+        "child", address=stage.address, kind=stage.kind, receipt=Receipt(state=Dead(), last_failure=failure)
+    )
+    _ = await store.enqueue(parent)
+    handoff = Settlement(_with_receipt(parent, Receipt(state=Delivered())), (child,))
+    assert await store.settle(handoff) == ParcelStatus(ReceiptStatus.DELIVERED)
+
+    letter = await store.dead_letter(child.id)
+    assert letter is not None
+    assert letter.parcel_id == child.id and letter.waybill.parent_id == parent.id
+    assert (letter.stage, letter.route, letter.last_failure, letter.requeued_to) == (stage, ("relay",), failure, None)
+
+    successor = await store.requeue(
+        child.id,
+        new_id="child:g1",
+        requeue_from="send",
+        route=stage,
+        payload=child.payload,
+        now=datetime(2030, 1, 1, tzinfo=UTC),
+    )
+    assert successor.id == "child:g1" and successor.waybill.retry_of == child.id and successor.waybill.generation == 1
+    assert await store.dead_letter(child.id) == replace(letter, requeued_to=successor.id)
+    assert await store.parcel_status([parent.id, child.id, successor.id]) == {
+        parent.id: ParcelStatus(ReceiptStatus.DELIVERED),
+        child.id: ParcelStatus(ReceiptStatus.DEAD),
+        successor.id: ParcelStatus(ReceiptStatus.DELIVERING),
+    }
+
+
+async def test_seventh_output_conflicts_with_stored_parcel_and_rejects_the_entire_batch(factory: StoreFactory) -> None:
+    store = _store(factory)
     parent = _parcel("parent", receipt=Receipt(outcome_unknown=True))
     follower = _parcel("follower")
     original = _parcel("stored")
@@ -141,8 +175,10 @@ def _invalid_child() -> Parcel:
         pytest.param((_invalid_child(),), ErrorKind.PERMANENT, id="invalid-data"),
     ],
 )
-async def test_rejected_outputs_record_the_failure_kind(outputs: tuple[Parcel, ...], kind: ErrorKind) -> None:
-    store = _store()
+async def test_rejected_outputs_record_the_failure_kind(
+    factory: StoreFactory, outputs: tuple[Parcel, ...], kind: ErrorKind
+) -> None:
+    store = _store(factory)
     parent = _parcel("parent")
     _ = await store.enqueue(parent)
     requested = _with_receipt(parent, Receipt(state=Delivered()))
@@ -154,13 +190,15 @@ async def test_rejected_outputs_record_the_failure_kind(outputs: tuple[Parcel, .
 
 
 @pytest.mark.parametrize("error", [KeyError, ValueError])
-async def test_an_exception_from_a_registered_selector_is_not_a_rejected_output(error: type[Exception]) -> None:
+async def test_an_exception_from_a_registered_selector_is_not_a_rejected_output(
+    factory: StoreFactory, error: type[Exception]
+) -> None:
     def resource(parcel: Parcel) -> str:
         if parcel.id == "c7":
             raise error("private provider failure")
         return "out"
 
-    store = MemoryStore({Route("relay", "post"): lambda _: "source", Route("send", "report"): resource})
+    store = factory({Route("relay", "post"): lambda _: "source", Route("send", "report"): resource})
     parent = _parcel("parent")
     _ = await store.enqueue(parent)
     children = _children()
@@ -183,8 +221,10 @@ async def test_an_exception_from_a_registered_selector_is_not_a_rejected_output(
         ("rejected", "lane"),
     ],
 )
-async def test_storage_faults_leave_the_whole_previous_view_intact(shape: str, failed_write: str) -> None:
-    store = _store()
+async def test_storage_faults_leave_the_whole_previous_view_intact(
+    factory: StoreFactory, faults: Faults, shape: str, failed_write: str
+) -> None:
+    store = _store(factory)
     parent, follower = _parcel("parent"), _parcel("follower")
     _ = await store.enqueue(parent)
     _ = await store.enqueue(follower)
@@ -203,30 +243,15 @@ async def test_storage_faults_leave_the_whole_previous_view_intact(shape: str, f
     elif shape == "rejected":
         children = (*_children()[:6], _parcel("bad", address="missing"))
     settlement = Settlement(_with_receipt(parent, receipt), children, resource_available_at=until)
-    # Fail the actual candidate write, after any earlier children have been staged.
-    module = "courier.presets.memory_store."
-    if failed_write in {"parent", "seventh"}:
-        target = module + "_State.write_row"
-        original = resolve_name(target)
-
-        def write_row(state: object, row: StoredParcel, deadline: datetime | None = None) -> None:
-            original(state, row, deadline)
-            if row.parcel.id == ("c7" if failed_write == "seventh" else parent.id):
-                raise OSError("storage fault")
-
-        fault = patch(target, new=write_row)
+    # Fail the actual write, after any earlier children have been staged.
+    if failed_write == "parent":
+        fault = faults.after_row(parent.id)
+    elif failed_write == "seventh":
+        fault = faults.after_row("c7")
     elif failed_write == "lane":
-        target = module + "_State.project"
-        project = resolve_name(target)
-
-        def project_lane(state: object, resource: str, deadline: datetime | None) -> None:
-            project(state, resource, deadline)
-            if resource == "source":
-                raise OSError("storage fault")
-
-        fault = patch(target, new=project_lane)
+        fault = faults.after_lane("source")
     else:
-        fault = patch.object(DeadLetter, "from_parcel", side_effect=OSError("storage fault"))
+        fault = faults.on_dead_letter(parent.id)
     with fault, pytest.raises(OSError, match="storage fault"):
         _ = await store.settle(settlement)
     assert (await store.read(parent.id)).parcel == parent
@@ -245,8 +270,8 @@ async def test_storage_faults_leave_the_whole_previous_view_intact(shape: str, f
         assert dead is not None and dead.last_failure == receipt.last_failure
 
 
-async def test_not_head_or_altered_parent_never_replaces_a_stored_parcel() -> None:
-    store = _store()
+async def test_not_head_or_altered_parent_never_replaces_a_stored_parcel(factory: StoreFactory) -> None:
+    store = _store(factory)
     parent, follower = _parcel("parent"), _parcel("follower")
     _ = await store.enqueue(parent)
     _ = await store.enqueue(follower)
@@ -259,16 +284,14 @@ async def test_not_head_or_altered_parent_never_replaces_a_stored_parcel() -> No
     assert (await store.read(parent.id)).parcel == parent
     assert (await store.read(follower.id)).parcel == follower
     assert await store.lane("out") is None
-    with pytest.raises(StoreError, match="transaction"):
-        _ = await store.settle(Settlement(parent), connection=Mock(spec=AsyncConnection))
 
 
 @pytest.mark.parametrize("state", [Cancelled(), Dropped()])
 @pytest.mark.parametrize("receipt", [Receipt(outcome_unknown=True), Receipt(state=Delivering(phase="executing"))])
 async def test_management_terminal_status_does_not_hide_uncertain_or_inflight_work(
-    state: Cancelled | Dropped, receipt: Receipt
+    factory: StoreFactory, state: Cancelled | Dropped, receipt: Receipt
 ) -> None:
-    store = _store()
+    store = _store(factory)
     parent = _parcel("parent", receipt=receipt)
     _ = await store.enqueue(parent)
     with pytest.raises(StoreError):

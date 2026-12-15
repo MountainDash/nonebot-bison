@@ -37,6 +37,7 @@ from courier.store import (
     StoreError,
     WaitingHead,
 )
+from tests.stores import Faults
 
 _SEND = Route("send", "post")
 _RELAY = Route("relay", "post")
@@ -149,6 +150,20 @@ async def test_writes_leave_the_schema_version_alone_and_preserve_the_hosts_tran
         assert await store.settle(Settlement(_delivered(parent))) == ParcelStatus(ReceiptStatus.DELIVERED)
     finally:
         await engine.dispose()
+
+
+async def test_row_fault_ignores_writer_reservation_in_a_running_host_transaction(sql_engine: AsyncEngine) -> None:
+    store = await _installed(sql_engine)
+    async with sql_engine.begin() as conn:
+        _ = await store.enqueue(_parcel("first"), connection=conn)
+        with Faults(sql_engine).after_row("last"), pytest.raises(OSError, match="storage fault"):
+            _ = await store.enqueue_many((_parcel("middle"), _parcel("last")), connection=conn)
+
+    assert await store.parcel_status(["first", "middle", "last"]) == {
+        "first": ParcelStatus(ReceiptStatus.DELIVERING),
+        "middle": None,
+        "last": None,
+    }
 
 
 async def test_a_caller_transaction_decides_whether_courier_writes_exist(sql_engine: AsyncEngine) -> None:
@@ -388,22 +403,6 @@ async def test_a_failed_dead_letter_write_rolls_back_the_parcel_and_lane(
     assert await store.dead_letter(first.id) == DeadLetter.from_parcel(parent)
     lane = await store.lane("room")
     assert lane is not None and lane.head == following.id and lane.resource_available_at == until
-
-
-async def test_a_child_handed_off_dead_has_an_audit_and_can_be_requeued(sql_engine: AsyncEngine) -> None:
-    store = await _installed(sql_engine)
-    parent = _parcel("parent")
-    _ = await store.enqueue(parent)
-    child = parent.derive(address=_RELAY.address, kind=_RELAY.kind, variant="v", payload=None)
-    death = Receipt(state=Dead(), attempts={_RELAY.address: 2}, outcome_unknown=True)
-    assert await store.settle(Settlement(_delivered(parent), (child.model_copy(update={"receipt": death}),))) == (
-        ParcelStatus(ReceiptStatus.DELIVERED)
-    )
-    letter = await store.dead_letter(child.id)
-    assert letter is not None and letter.attempt_count == 2 and letter.outcome_unknown
-    assert letter.waybill.parent_id == parent.id
-    successor = await store.requeue(child.id, new_id="g1", requeue_from="relay", route=_RELAY, payload=None, now=_NOW)
-    assert successor.waybill.retry_of == child.id and successor.waybill.generation == 1
 
 
 async def test_a_recorded_successor_survives_a_restart_and_is_never_replaced(tmp_path: Path) -> None:

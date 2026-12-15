@@ -4,14 +4,11 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncEngine
 
 from courier.parcel import Dead, Delivered, Delivering, ErrorKind, Parcel, Receipt, ReceiptStatus
-from courier.presets.memory_store import MemoryStore
-from courier.presets.sqlite_store import SQLiteStore
-from courier.presets.sqlite_store.schema import install_schema
 from courier.station import ResourceSelector, Route
 from courier.store import ParcelStatus, Settlement, StoreError, WaitingHead
+from tests.stores import BackendStore, StoreFactory
 
 _NOW = datetime(2030, 1, 1, tzinfo=UTC)
 _RELAY = Route("relay", "post")
@@ -19,13 +16,9 @@ _SEND = Route("send", "post")
 _RESOURCES: dict[Route, ResourceSelector] = {_RELAY: lambda _: "room", _SEND: lambda p: str(p.payload)}
 
 
-@pytest.fixture(params=["memory", "sqlite"])
-async def store(request: pytest.FixtureRequest, sql_engine: AsyncEngine) -> MemoryStore | SQLiteStore:
-    if request.param == "memory":
-        return MemoryStore(_RESOURCES)
-    async with sql_engine.begin() as conn:
-        _ = await install_schema(conn)
-    return SQLiteStore(sql_engine, _RESOURCES)
+@pytest.fixture
+def store(factory: StoreFactory) -> BackendStore:
+    return factory(_RESOURCES)
 
 
 def _delivered(parcel: Parcel) -> Parcel:
@@ -33,9 +26,7 @@ def _delivered(parcel: Parcel) -> Parcel:
 
 
 @pytest.mark.parametrize("resource", ["room", "other"])
-async def test_a_new_child_cannot_inherit_the_parents_execution(
-    store: MemoryStore | SQLiteStore, resource: str
-) -> None:
+async def test_a_new_child_cannot_inherit_the_parents_execution(store: BackendStore, resource: str) -> None:
     parent = Parcel.new(id="parent", address="relay", kind="post", payload=None)
     _ = await store.enqueue(parent)
     begun = await store.begin_attempt(parent.id, now=_NOW)
@@ -54,7 +45,7 @@ async def test_a_new_child_cannot_inherit_the_parents_execution(
     assert await store.waiting_heads() == (WaitingHead(resource, "next", None),)
 
 
-async def test_an_existing_child_replay_never_replaces_its_execution_state(store: MemoryStore | SQLiteStore) -> None:
+async def test_an_existing_child_replay_never_replaces_its_execution_state(store: BackendStore) -> None:
     parent = Parcel.new(id="parent", address="relay", kind="post", payload=None)
     child = parent.derive(address="send", kind="post", variant="v", payload="other")
     _ = await store.enqueue_many((parent, child))
@@ -65,9 +56,7 @@ async def test_an_existing_child_replay_never_replaces_its_execution_state(store
 
 
 @pytest.mark.parametrize("fold", [0, 1])
-async def test_settlement_distinguishes_both_occurrences_of_the_repeated_hour(
-    store: MemoryStore | SQLiteStore, fold: int
-) -> None:
+async def test_settlement_distinguishes_both_occurrences_of_the_repeated_hour(store: BackendStore, fold: int) -> None:
     stamp = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=fold)
     original = Parcel.new(id="p", address="relay", kind="post", payload=None, created_at=stamp)
     other = Parcel.new(id="p", address="relay", kind="post", payload=None, created_at=stamp.replace(fold=1 - fold))

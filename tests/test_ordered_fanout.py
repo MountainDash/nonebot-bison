@@ -1,15 +1,14 @@
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import anyio
 import pytest
 from loguru import logger
-from sqlalchemy.ext.asyncio import AsyncConnection
 
 from courier import Courier
 from courier.parcel import Delivered, Parcel, Receipt
-from courier.presets.memory_store import MemoryStore
 from courier.station import Registry, Route
-from courier.store import EnqueueOutcome, ParcelConflictError, Settlement, StoreError
+from courier.store import EnqueueOutcome, ParcelConflictError, Settlement
+from tests.stores import StoreFactory
 
 
 def _parent() -> Parcel:
@@ -45,7 +44,7 @@ def test_derived_identity_and_business_digest_survive_independent_replays() -> N
         _ = child("", "body")
 
 
-async def test_batch_commit_and_replay_preserve_positions_and_wake_once() -> None:
+async def test_batch_commit_and_replay_preserve_positions_and_wake_once(factory: StoreFactory) -> None:
     registry = Registry()
     visited: list[str] = []
 
@@ -53,7 +52,7 @@ async def test_batch_commit_and_replay_preserve_positions_and_wake_once() -> Non
     async def send(p: Parcel) -> None:
         visited.append(p.id)
 
-    store = MemoryStore(registry.resources)
+    store = factory(registry.resources)
     service = Courier(store, registry, logger=logger, automated=False)
     a, b = (_parent().derive(address="send", kind="report", variant=v, payload=v) for v in ("A", "B"))
     with anyio.fail_after(4):
@@ -76,7 +75,7 @@ async def test_batch_commit_and_replay_preserve_positions_and_wake_once() -> Non
     assert visited == [b.id, a.id]
 
 
-async def test_batch_admission_rolls_back_earlier_new_rows_on_late_rejection_or_fault() -> None:
+async def test_batch_admission_rolls_back_earlier_new_rows_on_late_rejection_or_fault(factory: StoreFactory) -> None:
     parent = _parent()
 
     def select(p: Parcel) -> str:
@@ -84,7 +83,7 @@ async def test_batch_admission_rolls_back_earlier_new_rows_on_late_rejection_or_
             raise OSError("selector")
         return "room"
 
-    store = MemoryStore({Route("send", "report"): select})
+    store = factory({Route("send", "report"): select})
     first = parent.derive(address="send", kind="report", variant="1", payload="first")
     conflict = parent.derive(address="send", kind="report", variant="1", payload="different")
     fault = parent.derive(address="send", kind="report", variant="2", payload="private provider fault")
@@ -92,15 +91,15 @@ async def test_batch_admission_rolls_back_earlier_new_rows_on_late_rejection_or_
         with pytest.raises(error):
             _ = await store.enqueue_many((first, bad))
         assert await store.lane("room") is None and await store.parcel_status([first.id]) == {first.id: None}
-    with pytest.raises(StoreError, match="transaction"):
-        _ = await store.enqueue_many((first,), connection=Mock(spec=AsyncConnection))
     with pytest.raises(TypeError, match="tuple"):
         _ = await store.enqueue_many(iter((first,)))  # pyright: ignore[reportArgumentType]
 
 
-async def test_relay_reentry_deduplicates_an_existing_child_and_atomically_settles_the_sibling() -> None:
+async def test_relay_reentry_deduplicates_an_existing_child_and_atomically_settles_the_sibling(
+    factory: StoreFactory,
+) -> None:
     parent = _parent()
-    store = MemoryStore({Route("relay", "report"): lambda _: "source", Route("send", "report"): lambda _: "room"})
+    store = factory({Route("relay", "report"): lambda _: "source", Route("send", "report"): lambda _: "room"})
 
     def children() -> tuple[Parcel, ...]:
         return tuple(parent.derive(address="send", kind="report", variant=v, payload=v) for v in ("B", "A"))

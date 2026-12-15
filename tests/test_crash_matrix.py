@@ -1,7 +1,7 @@
-"""崩溃原子性矩阵：子进程在结算提交前后、子行写入中、死信写入中与宿主事务提交前后被强杀。
+"""SQLite crash injection matrix, run with and without the durability profile.
 
-每个点都先让子进程真实地写到该位置并 `os._exit`，再用另一个 engine 重新打开同一个数据库，
-检查留下的状态。这里只断言原子性；重启后的恢复语义在恢复测试里单独验收。
+The child process exits after a real write at each crash point. A new engine then
+checks whether the transaction committed as a whole.
 """
 
 import subprocess
@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from courier.parcel import Dead, Delivered, Delivering, ErrorKind, Failure, Parcel
 from courier.presets.sqlite_store import SQLiteStore
+from courier.presets.sqlite_store.profile import apply_profile
 from courier.presets.sqlite_store.schema import install_schema
 from courier.station import ResourceSelector, Route
 from courier.store import EnqueueOutcome, ParcelStatus, ReceiptStatus, Settlement
@@ -26,6 +27,14 @@ _SEND = Route("send", "post")
 _RELAY = Route("relay", "post")
 _RESOURCES: dict[Route, ResourceSelector] = {_SEND: lambda _: "room", _RELAY: lambda _: "out"}
 _NOW = datetime(2030, 1, 1, tzinfo=UTC)
+
+
+@pytest.fixture(params=[False, True], ids=["unprofiled", "profiled"])
+def profiled(request: pytest.FixtureRequest, sql_engine: AsyncEngine) -> bool:
+    if request.param:
+        apply_profile(sql_engine)
+        return True
+    return False
 
 
 def _parcel(id_: str) -> Parcel:
@@ -62,23 +71,27 @@ async def test_crash_helper_runs_from_outside_the_checkout(
 
 
 @asynccontextmanager
-async def _reopened(sql_engine: AsyncEngine) -> AsyncGenerator[tuple[AsyncEngine, SQLiteStore]]:
+async def _reopened(sql_engine: AsyncEngine, *, profiled: bool) -> AsyncGenerator[tuple[AsyncEngine, SQLiteStore]]:
     """What another process sees when it opens the same database file."""
     engine = create_async_engine(sql_engine.url)
+    if profiled:
+        apply_profile(engine)
     try:
         yield engine, SQLiteStore(engine, _RESOURCES)
     finally:
         await engine.dispose()
 
 
-async def test_a_kill_before_the_settlement_commit_leaves_the_execution_unsettled(sql_engine: AsyncEngine) -> None:
+async def test_a_kill_before_the_settlement_commit_leaves_the_execution_unsettled(
+    sql_engine: AsyncEngine, profiled: bool
+) -> None:
     async with sql_engine.begin() as connection:
         _ = await install_schema(connection)
-    crash_at("settle-before-commit", sql_engine.url)
+    crash_at("settle-before-commit", sql_engine.url, profiled=profiled)
     parent = _parcel("parent")
     children = _children(parent, 1)
 
-    async with _reopened(sql_engine) as (_, store):
+    async with _reopened(sql_engine, profiled=profiled) as (_, store):
         assert await store.parcel_status([parent.id, children[0].id]) == {
             parent.id: ParcelStatus(ReceiptStatus.DELIVERING),
             children[0].id: None,
@@ -96,15 +109,15 @@ async def test_a_kill_before_the_settlement_commit_leaves_the_execution_unsettle
 
 
 async def test_a_kill_after_the_settlement_commit_neither_re_enters_nor_loses_the_handoff(
-    sql_engine: AsyncEngine,
+    sql_engine: AsyncEngine, profiled: bool
 ) -> None:
     async with sql_engine.begin() as connection:
         _ = await install_schema(connection)
-    crash_at("settle-after-commit", sql_engine.url)
+    crash_at("settle-after-commit", sql_engine.url, profiled=profiled)
     parent = _parcel("parent")
     children = _children(parent, 1)
 
-    async with _reopened(sql_engine) as (_, store):
+    async with _reopened(sql_engine, profiled=profiled) as (_, store):
         assert await store.parcel_status([parent.id, children[0].id, "follower"]) == {
             parent.id: ParcelStatus(ReceiptStatus.DELIVERED),
             children[0].id: ParcelStatus(ReceiptStatus.DELIVERING),
@@ -116,14 +129,14 @@ async def test_a_kill_after_the_settlement_commit_neither_re_enters_nor_loses_th
         assert {head.parcel_id for head in await store.waiting_heads()} == {"follower", children[0].id}
 
 
-async def test_a_kill_while_writing_children_leaves_no_partial_handoff(sql_engine: AsyncEngine) -> None:
+async def test_a_kill_while_writing_children_leaves_no_partial_handoff(sql_engine: AsyncEngine, profiled: bool) -> None:
     async with sql_engine.begin() as connection:
         _ = await install_schema(connection)
-    crash_at("settle-child-write", sql_engine.url)
+    crash_at("settle-child-write", sql_engine.url, profiled=profiled)
     parent = _parcel("parent")
     children = _children(parent, 7)
 
-    async with _reopened(sql_engine) as (_, store):
+    async with _reopened(sql_engine, profiled=profiled) as (_, store):
         assert await store.parcel_status([parent.id, *(child.id for child in children)]) == {
             parent.id: ParcelStatus(ReceiptStatus.DELIVERING),
             **dict.fromkeys(child.id for child in children),
@@ -140,15 +153,15 @@ async def test_a_kill_while_writing_children_leaves_no_partial_handoff(sql_engin
 
 
 async def test_a_kill_while_writing_the_dead_letter_leaves_the_generation_unsettled(
-    sql_engine: AsyncEngine,
+    sql_engine: AsyncEngine, profiled: bool
 ) -> None:
     async with sql_engine.begin() as connection:
         _ = await install_schema(connection)
-    crash_at("settle-dead-letter-write", sql_engine.url)
+    crash_at("settle-dead-letter-write", sql_engine.url, profiled=profiled)
     parent = _parcel("parent")
     failure = Failure(kind=ErrorKind.PERMANENT, message="destination unavailable")
 
-    async with _reopened(sql_engine) as (_, store):
+    async with _reopened(sql_engine, profiled=profiled) as (_, store):
         assert (await store.read(parent.id)).parcel.receipt.state == Delivering(phase="executing")
         assert await store.dead_letter(parent.id) is None
         room = await store.lane("room")
@@ -165,23 +178,23 @@ async def test_a_kill_while_writing_the_dead_letter_leaves_the_generation_unsett
 
 
 async def test_a_kill_in_a_source_scheduling_transaction_keeps_its_cursor_and_parcel_in_step(
-    sql_engine: AsyncEngine,
+    sql_engine: AsyncEngine, profiled: bool
 ) -> None:
     async with sql_engine.begin() as connection:
         _ = await install_schema(connection)
         _ = await connection.exec_driver_sql("CREATE TABLE host_sources (source TEXT NOT NULL PRIMARY KEY)")
     parcel = _parcel("fetch:1")
-    crash_at("source-before-commit", sql_engine.url)
+    crash_at("source-before-commit", sql_engine.url, profiled=profiled)
 
-    async with _reopened(sql_engine) as (engine, store):
+    async with _reopened(sql_engine, profiled=profiled) as (engine, store):
         async with engine.connect() as connection:
             assert (await connection.execute(text("SELECT source FROM host_sources"))).scalars().all() == []
         assert await store.parcel_status([parcel.id]) == {parcel.id: None}
         assert await store.lane("room") is None
 
-    crash_at("source-after-commit", sql_engine.url)
+    crash_at("source-after-commit", sql_engine.url, profiled=profiled)
 
-    async with _reopened(sql_engine) as (engine, store):
+    async with _reopened(sql_engine, profiled=profiled) as (engine, store):
         async with engine.connect() as connection:
             assert (await connection.execute(text("SELECT source FROM host_sources"))).scalars().all() == ["feed"]
         assert await store.parcel_status([parcel.id]) == {parcel.id: ParcelStatus(ReceiptStatus.DELIVERING)}

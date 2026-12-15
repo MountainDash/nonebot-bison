@@ -12,10 +12,10 @@ __all__ = ["CRASH_EXIT", "crash_at"]
 CRASH_EXIT: Final = 73
 
 
-def crash_at(point: str, url: URL) -> None:
+def crash_at(point: str, url: URL, *, profiled: bool = False) -> None:
     """Only an immediate exit at the requested injection point counts as a crash."""
     finished = subprocess.run(
-        [sys.executable, "-m", "tests.crash_child", point, url.render_as_string()],
+        [sys.executable, "-m", "tests.crash_child", point, url.render_as_string(), *(["profile"] if profiled else [])],
         check=False,
         cwd=Path(__file__).resolve().parents[1],
         timeout=30,

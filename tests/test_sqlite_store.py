@@ -1,6 +1,7 @@
 """SQLiteStore 独有的行为：宿主事务决定提交、重启后的耐久与顺序、跨实例并发。"""
 
 import asyncio
+import sqlite3
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import Connection, inspect, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 import courier.presets.sqlite_store._rows as _rows
@@ -150,6 +151,29 @@ async def test_writes_leave_the_schema_version_alone_and_preserve_the_hosts_tran
         assert await store.settle(Settlement(_delivered(parent))) == ParcelStatus(ReceiptStatus.DELIVERED)
     finally:
         await engine.dispose()
+
+
+async def test_stale_wal_snapshot_leaves_the_host_in_control_of_retry(durable_engine: AsyncEngine) -> None:
+    store = await _installed(durable_engine)
+    async with durable_engine.connect() as host:
+        _ = await host.exec_driver_sql("BEGIN")
+        assert await store.parcel_status(["first"], connection=host) == {"first": None}
+        _ = await store.enqueue(_parcel("first"))
+
+        with pytest.raises(OperationalError) as failure:
+            _ = await store.enqueue(_parcel("second"), connection=host)
+        assert isinstance(failure.value.orig, sqlite3.OperationalError)
+        assert failure.value.orig.sqlite_errorcode == sqlite3.SQLITE_BUSY_SNAPSHOT
+        assert host.in_transaction()
+        assert await store.parcel_status(["first", "second"], connection=host) == {"first": None, "second": None}
+        await host.rollback()
+
+    async with durable_engine.begin() as retry:
+        assert await store.enqueue(_parcel("second"), connection=retry) is EnqueueOutcome.ENQUEUED
+    assert await store.parcel_status(["first", "second"]) == {
+        "first": ParcelStatus(ReceiptStatus.DELIVERING),
+        "second": ParcelStatus(ReceiptStatus.DELIVERING),
+    }
 
 
 async def test_row_fault_ignores_writer_reservation_in_a_running_host_transaction(sql_engine: AsyncEngine) -> None:

@@ -8,8 +8,9 @@ from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from types import MappingProxyType
-from typing import override
+from typing import Final, override
 
 import anyio
 from anyio.lowlevel import checkpoint_if_cancelled
@@ -45,10 +46,13 @@ from ...store import (
     StoreError,
     WaitingHead,
 )
-from ._transaction import require_sqlite, reserve_writer
+from ._transaction import ensure_transaction_started, require_sqlite, reserve_writer
 from .schema import dead_letters, parcels
 
 __all__ = ["SQLiteStore"]
+
+# Leave room below a driver's per-statement limit on bound parameters.
+_STATUS_CHUNK: Final = 500
 
 
 def _later(first: datetime | None, second: datetime | None) -> datetime | None:
@@ -474,7 +478,15 @@ class SQLiteStore(Store[Parcel]):
     async def parcel_status(
         self, ids: Sequence[str], *, connection: AsyncConnection | None = None
     ) -> dict[str, ParcelStatus | None]:
-        async with self._reading(connection) as owned:
-            rows = (await owned.execute(select(parcels.c.id, parcels.c.status).where(parcels.c.id.in_(ids)))).all()
-        found = {id_: ParcelStatus(ReceiptStatus(status)) for id_, status in rows}
-        return {id_: found.get(id_) for id_ in ids}
+        """Missing ids keep their None entry. Multi-chunk reads require transaction-wide snapshot isolation."""
+        statuses: dict[str, ParcelStatus | None] = dict.fromkeys(ids)
+        if not statuses:
+            return statuses
+        async with self._reading(connection) as conn:
+            if len(statuses) > _STATUS_CHUNK:
+                await ensure_transaction_started(conn)
+            for chunk in batched(statuses, _STATUS_CHUNK, strict=False):
+                rows = await conn.execute(select(parcels.c.id, parcels.c.status).where(parcels.c.id.in_(chunk)))
+                for id_, status in rows:
+                    statuses[id_] = ParcelStatus(ReceiptStatus(status))
+        return statuses

@@ -312,12 +312,12 @@ async def test_host_can_commit_after_failed_redelivery_without_claiming_the_dead
         )
     async with sql_engine.begin() as conn:
         with pytest.raises(DBAPIError, match="write failed"):
-            _ = await store.requeue(
-                old.id, new_id="g1", requeue_from="send", route=_SEND, payload=None, now=_NOW, connection=conn
+            _ = await store.redeliver(
+                old.id, new_id="g1", restart_at="send", route=_SEND, payload=None, now=_NOW, connection=conn
             )
         _ = await store.enqueue(_parcel("kept"), connection=conn)
     letter = await store.dead_letter(old.id)
-    assert letter is not None and letter.requeued_to is None
+    assert letter is not None and letter.successor_id is None
     assert await store.parcel_status(["g1", "kept"]) == {"g1": None, "kept": ParcelStatus(ReceiptStatus.DELIVERING)}
 
 
@@ -435,16 +435,16 @@ async def test_a_recorded_successor_survives_a_restart_and_is_never_replaced(tmp
     store = await _installed(first)
     old = _parcel("old", receipt=Receipt(state=Dead(), attempts={_SEND.address: 3}))
     _ = await store.enqueue(old)
-    successor = await store.requeue(old.id, new_id="g1", requeue_from="send", route=_SEND, payload="again", now=_NOW)
+    successor = await store.redeliver(old.id, new_id="g1", restart_at="send", route=_SEND, payload="again", now=_NOW)
     await first.dispose()
 
     second = create_async_engine(url)
     try:
         restarted = SQLiteStore(second, _RESOURCES)
         letter = await restarted.dead_letter(old.id)
-        assert letter is not None and letter.requeued_to == "g1" and letter.attempt_count == 3
+        assert letter is not None and letter.successor_id == "g1" and letter.attempt_count == 3
         assert (
-            await restarted.requeue(old.id, new_id="g2", requeue_from="send", route=_SEND, payload="other", now=_NOW)
+            await restarted.redeliver(old.id, new_id="g2", restart_at="send", route=_SEND, payload="other", now=_NOW)
             == successor
         )
         assert await restarted.parcel_status(["g2"]) == {"g2": None}
@@ -496,8 +496,8 @@ async def test_two_store_instances_share_one_database_and_one_successor(
 
         async def request(store: SQLiteStore, new_id: str) -> Parcel:
             async with engine.begin() if external else nullcontext(None) as conn:
-                return await store.requeue(
-                    old.id, new_id=new_id, requeue_from="send", route=_SEND, payload=new_id, now=_NOW, connection=conn
+                return await store.redeliver(
+                    old.id, new_id=new_id, restart_at="send", route=_SEND, payload=new_id, now=_NOW, connection=conn
                 )
 
         first, second = await asyncio.gather(request(left, "from-left"), request(right, "from-right"))
@@ -508,7 +508,7 @@ async def test_two_store_instances_share_one_database_and_one_successor(
             loser: None,
         }
         letter = await left.dead_letter(old.id)
-        assert letter is not None and letter.requeued_to == first.id
+        assert letter is not None and letter.successor_id == first.id
     finally:
         await engine.dispose()
 

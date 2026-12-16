@@ -107,18 +107,25 @@ async def test_settlement_audits_a_child_produced_dead_and_allows_its_redelivery
     letter = await store.dead_letter(child.id)
     assert letter is not None
     assert letter.parcel_id == child.id and letter.waybill.parent_id == parent.id
-    assert (letter.stage, letter.route, letter.last_failure, letter.requeued_to) == (stage, ("relay",), failure, None)
+    assert (letter.stage, letter.route, letter.last_failure, letter.successor_id) == (
+        stage,
+        ("relay",),
+        failure,
+        None,
+    )
 
-    successor = await store.requeue(
+    successor = await store.redeliver(
         child.id,
         new_id="child:g1",
-        requeue_from="send",
+        restart_at="send",
         route=stage,
         payload=child.payload,
         now=datetime(2030, 1, 1, tzinfo=UTC),
     )
-    assert successor.id == "child:g1" and successor.waybill.retry_of == child.id and successor.waybill.generation == 1
-    assert await store.dead_letter(child.id) == replace(letter, requeued_to=successor.id)
+    assert (
+        successor.id == "child:g1" and successor.waybill.redelivery_of == child.id and successor.waybill.generation == 1
+    )
+    assert await store.dead_letter(child.id) == replace(letter, successor_id=successor.id)
     assert await store.parcel_status([parent.id, child.id, successor.id]) == {
         parent.id: ParcelStatus(ReceiptStatus.DELIVERED),
         child.id: ParcelStatus(ReceiptStatus.DEAD),

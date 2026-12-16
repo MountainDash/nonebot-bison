@@ -137,7 +137,7 @@ live ref 文件缺失属于 `artifact_missing`：显式死信并告警，不允�
 
 - `DELIVERING`（包括 held）与仍可重投的 `DEAD` 都是 live ref。
 - `DELIVERED`、`CANCELLED`、`DROPPED` 是 settled，下一次 GC 释放。
-- 原死信重投后标记 `requeued_to`，不再可重投。直接从 send 重投并复用旧 artifact 时，新 ref 与新 Parcel 同事务建立后才释放旧 ref；退回 parse/render 的新代不再引用旧 artifact，重投提交后即可对账释放，新的引用由正常文件发布事务后建。
+- 原死信重投后记录 `successor_id`，不再可重投。直接从 send 重投并复用旧 artifact 时，新 ref 与新 Parcel 同事务建立后才释放旧 ref；退回 parse/render 的新代不再引用旧 artifact，重投提交后即可对账释放，新的引用由正常文件发布事务后建。
 - 显式放弃死信后才释放其最后的 live ref。年龄 TTL 与容量 LRU 都不得强删 live ref。
 
 bison 定期通过 courier 的 `parcel_status(ids)` 批量对账，然后更新自己的 artifact_ref；不跨 schema join。运输事件可以加速释放，但周期对账才是正确性兜底。「settled 后立即删」指最迟下一个 GC 周期，不依赖一条可能丢失的进程事件。

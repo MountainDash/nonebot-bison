@@ -143,7 +143,7 @@ async def load_dead_letter(connection: AsyncConnection, parcel_id: str) -> DeadL
         row.attempt_count,
         None if row.last_failure is None else Failure.model_validate_json(row.last_failure),
         outcome_unknown=row.outcome_unknown,
-        requeued_to=row.requeued_to,
+        successor_id=row.successor_id,
     )
 
 
@@ -191,6 +191,6 @@ async def insert_dead_letter(connection: AsyncConnection, parcel: Parcel) -> Non
             attempt_count=letter.attempt_count,
             last_failure=_failure_json(letter.last_failure),
             outcome_unknown=letter.outcome_unknown,
-            requeued_to=None,
+            successor_id=None,
         )
     )

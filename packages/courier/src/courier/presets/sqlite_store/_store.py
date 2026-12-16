@@ -64,7 +64,7 @@ class _UnknownRoute(StoreError):
     """No resource selector is registered for this address and kind."""
 
 
-class _RequeueRequired(StoreError):
+class _RedeliveryRequired(StoreError):
     """Only a conditional dead-letter write can open a redelivery generation."""
 
 
@@ -183,8 +183,8 @@ class SQLiteStore(Store[Parcel]):
                         raise ParcelConflictError(parcel.id, stored_hash, parcel.waybill.content_hash)
                     outcomes.append(EnqueueOutcome.ALREADY_EXISTS)
                     continue
-                if parcel.waybill.retry_of is not None:
-                    raise _RequeueRequired("admit a redelivery root through requeue")
+                if parcel.waybill.redelivery_of is not None:
+                    raise _RedeliveryRequired("admit a redelivery root through redeliver")
                 select = self._resources.get(station.Route.from_waybill(parcel.waybill))
                 if select is None:
                     raise _UnknownRoute("unregistered address and kind")
@@ -287,7 +287,7 @@ class SQLiteStore(Store[Parcel]):
                 if child.waybill.address in route:
                     return Failure(kind=ErrorKind.ROUTING, message=f"output {position}: address already visited")
                 continue
-            if child.waybill.retry_of is not None:
+            if child.waybill.redelivery_of is not None:
                 return Failure(
                     kind=ErrorKind.PERMANENT, message=f"output {position}: redelivery requires a dead letter"
                 )
@@ -376,12 +376,12 @@ class SQLiteStore(Store[Parcel]):
             return ParcelStatus(receipt.state.status)
 
     @override
-    async def requeue(
+    async def redeliver(
         self,
         dead_id: str,
         *,
         new_id: str,
-        requeue_from: str,
+        restart_at: str,
         route: station.Route,
         payload: JsonValue,
         now: datetime,
@@ -392,16 +392,16 @@ class SQLiteStore(Store[Parcel]):
         async with self._writing(connection) as conn:
             letter = await _rows.load_dead_letter(conn, dead_id)
             if letter is None:
-                raise StoreError("requeue requires an existing dead letter")
-            if letter.requeued_to is not None:
-                successor = await _rows.load_parcel(conn, letter.requeued_to)
+                raise StoreError("redeliver requires an existing dead letter")
+            if letter.successor_id is not None:
+                successor = await _rows.load_parcel(conn, letter.successor_id)
                 if successor is None:
                     raise StoreError(f"dead letter {dead_id!r} points at a missing parcel")
                 return successor.parcel
 
             parcel = letter.repack(
                 new_id=new_id,
-                requeue_from=requeue_from,
+                restart_at=restart_at,
                 route=route,
                 payload=payload,
                 metadata=metadata,
@@ -413,15 +413,15 @@ class SQLiteStore(Store[Parcel]):
                 stored_hash = stored.parcel.waybill.content_hash
                 if stored_hash != parcel.waybill.content_hash:
                     raise ParcelConflictError(parcel.id, stored_hash, parcel.waybill.content_hash)
-                raise StoreError("requeue requires an unused parcel id")
+                raise StoreError("redeliver requires an unused parcel id")
             select = self._resources.get(station.Route.from_waybill(parcel.waybill))
             if select is None:
                 raise _UnknownRoute("unregistered address and kind")
             successor = StoredParcel.admit(parcel, select)
             claimed = await conn.execute(
                 update(dead_letters)
-                .where(dead_letters.c.parcel_id == dead_id, dead_letters.c.requeued_to.is_(None))
-                .values(requeued_to=parcel.id)
+                .where(dead_letters.c.parcel_id == dead_id, dead_letters.c.successor_id.is_(None))
+                .values(successor_id=parcel.id)
             )
             if claimed.rowcount != 1:
                 # The link is written once; this transaction read the letter before another one linked it.

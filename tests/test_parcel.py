@@ -66,7 +66,7 @@ def test_parcel_json_round_trip_across_all_five_statuses(tag: str, state: Receip
             content_hash="publisher:v3:post-42",
             parent_id="render:post-42",
             root_id="send:sub-1:post-42",
-            retry_of="send:sub-1:post-42:gen0",
+            redelivery_of="send:sub-1:post-42:gen0",
             generation=1,
             created_at=_sample_time(),
         ),
@@ -107,7 +107,7 @@ def test_parcel_new_defaults_root_id_and_computes_content_hash() -> None:
 
     assert parcel.waybill.root_id == "report:42"
     assert parcel.waybill.parent_id is None
-    assert parcel.waybill.retry_of is None
+    assert parcel.waybill.redelivery_of is None
     assert parcel.waybill.generation == 0
     assert parcel.waybill.content_hash == compute_content_hash(payload)
     assert parcel.receipt.state == Delivering(phase="waiting")
@@ -171,7 +171,7 @@ def test_content_hash_is_canonical_versioned_and_independent_of_lineage() -> Non
         payload={"a": 1, "b": 2},
         parent_id="parent-2",
         root_id="p1:gen2",
-        retry_of="dead-0",
+        redelivery_of="dead-0",
         generation=2,
         created_at=_sample_time() + timedelta(minutes=10),
         receipt=Receipt(state=Dead(), outcome_unknown=True),
@@ -258,7 +258,7 @@ def test_parcel_and_receipt_invariants() -> None:
         _ = Delivering(next_attempt_at=naive)
 
     with pytest.raises(ValidationError, match="generation >= 1"):
-        _ = Parcel.new(id="p2", address="a", kind="k", payload=None, retry_of="p1", generation=0)
+        _ = Parcel.new(id="p2", address="a", kind="k", payload=None, redelivery_of="p1", generation=0)
 
     with pytest.raises(ValidationError):
         _ = Parcel.new(id="p1", address="a", kind="k", payload=None, generation=True)

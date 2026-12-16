@@ -6,18 +6,35 @@
 
 ## 1. 组件模型
 
-**五类组件，一个通用适配器。** 组件作者不写 courier 的面单、地址、资源键、血缘或 `next_attempt_at`。
+**五类组件，按能力协议设站，一个通用站点接驳口（`Dock`）。** 组件作者不写 courier 的面单、地址、资源键、血缘或 `next_attempt_at`。
+
+`bison.component.Component` 是协议，不要求继承。`Kind` 枚举对应下表五类角色。`Ctx` 是本次调用所需的具体服务或上下文类型；不需要服务时省略第三个类型参数，调用时传 `None`。
 
 ```python
-class Component[In, Out](ABC):
-    kind: ClassVar[str]
-    config_model: type[BaseModel]
-    async def run(self, item: In, ctx) -> Out: ...
+class Component[In, Out, Ctx = None](Protocol):
+    kind: ClassVar[Kind]
+    config_model: ClassVar[type[BaseModel]]
+    async def run(self, item: In, ctx: Ctx, /) -> Out: ...
+
+@runtime_checkable
+class Stationed(Protocol):
+    @property
+    def station_policy(self) -> StationPolicy: ...
 ```
 
-通用站点适配器从本次包裹解出业务输入 `item`，从宿主容器取得声明的服务，再调用 `component.run(item, ctx)`。例如 Parser 收到 `RawPost`，不必接收 `Parcel` 或声明解包标记。输入声明见 [courier 站点规格](0001-courier.md#站点如何声明服务和包裹输入)，服务装配见 [ADR 0003](../adr/0003-di-open-vocabulary-closed-mechanism.md)。
+宿主将同一份 `courier.station.Registry` 交给运输器和 `bison.registry.Registry(stations)`。`registry.register(name, component, *, dock=None)` 按 `(kind, name)` 登记，是否建立独立站点遵循以下规则：
 
-组件执行必须可取消；组件拥有并清理自己创建的 client、页面、进程或其他资源，通用流水线不需要知道这些资源的具体类型。
+- `Fetcher`、`Renderer`、`Sender` 按角色默认独立成站；实现 `Stationed` 协议（类属性、实例字段或只读 `@property` 均可）可覆写组件自身的 `StationPolicy(min_interval=..., side_effecting=...)`。`Sender` 站点总是标记为有外部副作用。
+- `Parser`、`Enricher` 默认为内联步骤，由所在站点直接调用；实现 `Stationed` 协议即表明需要独立成站。
+- 需要独立成站的组件必须传入宿主侧的 `dock=Dock(...)`，否则注册期报错；内联组件不得传入 `dock`，传入时同样报错。组件类别与面单上的包裹种类互不替代。`registry.entries` 只读，列出配置模型、可选站点路由和站点所需的服务键。
+
+站点的一次调用分三步，`Dock` 声明业务输入的组装方式、站点投递规则和输出交接方式：
+
+1. `bind` 函数用[站点输入声明](0001-courier.md#站点如何声明服务和包裹输入)解出本次业务输入，从[宿主容器](../adr/0003-di-open-vocabulary-closed-mechanism.md)取得服务，返回 `(item, ctx)`。这一步完成前不算一次站点调用，不能执行外部发送。
+2. 站点直接等待 `component.run(item, ctx)`。例如 Parser 收到 `RawPost`，无需接收 `Parcel` 或声明解包标记。异常与取消向外传播。
+3. 仅在成功时，宿主的 `handoff(parent, result)` 把业务结果转换为有序子包裹或 `None`，交回 courier 统一结算。`bind` 和 `handoff` 都可异步实现。
+
+组件必须响应取消。单次使用的资源在 `run` 内清理；跨调用持有 client、页面或进程的组件可实现 `lifespan()` 异步上下文管理器。宿主在 `async with registry.lifespan():` 内启动并[关闭运输器](0003-operations.md#2-关闭与资源所有权)，由 `courier.start` 冻结站点与 DI。进入作用域后禁止追加组件，同一实例只进入一次。启动失败或 worker 退出后，已进入的组件按逆序释放资源。进入失败的组件自行清理未完成的初始化；借用的宿主服务仍由宿主关闭。
 
 「新增一个平台 ≈ 100 行」仍是心智模型：最简单的抓取器只写一个类 + 一个 `run`，默认链路完成其余工作。
 
@@ -200,14 +217,14 @@ Fetcher 必须声明补抓能力：
 
 人工重投使用当前有效配置、当前凭证和当前组件实现，保留原内容与自然身份，并根据当前计划选择**最早必要接入点**：
 
-| 原死信与当前计划 | `requeue_from` 与 artifact 规则 |
+| 原死信与当前计划 | `restart_at` 与 artifact 规则 |
 |---|---|
 | fetch 失败，没有可用内容快照 | 从 fetch 重进，不涉及 artifact |
 | Parser/Enricher 死信 | 计划不变时从持久 RawPost 进入原失败 step；计划变化时进入最早变化 step；必要 RawPost 缺失则可见拒绝 |
 | render 失败，或 send 失败但渲染计划已变化 | 从持久 Report 重进 render；重投时不预建 artifact_ref，正常发布后再建 |
 | send 失败，当前渲染计划仍兼容原 artifact 且文件存在 | 从 send 重进，并在重投事务中建立新 artifact_ref |
 
-Sender 或凭证变化但渲染计划仍兼容时可以复用 artifact；Renderer 配置、实现版本或 Sender 能力变体变化必须退回 render。重投创建新预算根，原死信条件记录 `requeued_to`，重复请求得到同一接入点与同一新代。必要 RawPost、Report 或 artifact 已缺失时明确拒绝，不伪造可恢复性。
+Sender 或凭证变化但渲染计划仍兼容时可以复用 artifact；Renderer 配置、实现版本或 Sender 能力变体变化必须退回 render。重投创建新预算根，原死信条件记录 `successor_id`，重复请求得到同一接入点与同一新代。必要 RawPost、Report 或 artifact 已缺失时明确拒绝，不伪造可恢复性。
 
 共享上游死信按原订阅集合快照逐成员过滤：已删除或无权限的成员排除，其余成员按当前计划重新分组；只有没有任何可重投成员时才整体拒绝。整组采用所有合格成员中**最早的必要接入点**，保证一次重投只有一个新预算根，之后再走正常分组；只有整组都能直接复用旧 artifact 时才从 send 重投。
 

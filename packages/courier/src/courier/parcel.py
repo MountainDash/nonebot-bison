@@ -139,8 +139,8 @@ class Waybill(_WireModel):
     content_hash: _NonEmptyStr
     root_id: _NonEmptyStr
     parent_id: _NonEmptyStr | None = None
-    retry_of: _NonEmptyStr | None = None
-    requeue_from: _NonEmptyStr | None = None
+    redelivery_of: _NonEmptyStr | None = None
+    restart_at: _NonEmptyStr | None = None
     generation: NonNegativeInt = 0
     created_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -152,10 +152,10 @@ class Waybill(_WireModel):
 
     @model_validator(mode="after")
     def _validate_redelivery_generation(self) -> Self:
-        if self.requeue_from is not None and self.retry_of is None:
-            raise ValueError("a requeue_from entry point requires retry_of")
-        if self.retry_of is not None and self.generation < 1:
-            raise ValueError("redelivered parcel (retry_of set) must have generation >= 1")
+        if self.restart_at is not None and self.redelivery_of is None:
+            raise ValueError("a restart_at entry point requires redelivery_of")
+        if self.redelivery_of is not None and self.generation < 1:
+            raise ValueError("redelivered parcel (redelivery_of set) must have generation >= 1")
         return self
 
 
@@ -169,8 +169,8 @@ class _WaybillOptions(TypedDict, total=False):
     content_hash: str | None
     root_id: str | None
     parent_id: str | None
-    retry_of: str | None
-    requeue_from: str | None
+    redelivery_of: str | None
+    restart_at: str | None
     generation: int
     created_at: datetime | None
 

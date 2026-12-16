@@ -138,10 +138,10 @@ async def test_new_generation_gets_its_own_resource_while_the_dead_parcel_stays_
         receipt=Receipt(state=Dead()),
     )
     assert await store.enqueue(old) is EnqueueOutcome.ENQUEUED
-    new = await store.requeue(
+    new = await store.redeliver(
         old.id,
         new_id="g1",
-        requeue_from="fetch",
+        restart_at="fetch",
         route=Route("fetch", "poll"),
         payload="same",
         metadata={"credential_id": "rotated"},
@@ -172,10 +172,10 @@ async def test_memory_store_refuses_every_caller_transaction_before_reading_or_w
     with pytest.raises(StoreError, match="transaction"):
         _ = await store.settle(Settlement(parcel), connection=connection)
     with pytest.raises(StoreError, match="transaction"):
-        _ = await store.requeue(
+        _ = await store.redeliver(
             dead.id,
             new_id="g1",
-            requeue_from="a",
+            restart_at="a",
             route=Route("a", "k"),
             payload=None,
             now=parcel.waybill.created_at,

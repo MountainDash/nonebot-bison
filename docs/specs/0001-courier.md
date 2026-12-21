@@ -4,7 +4,7 @@
 
 ## 1. 职责与非职责
 
-**职责：** 接收「包裹 + 地址」，按信道保序、按资源共享节流，以单 worker 串行执行站点，统一结算每次执行，直到包裹终结或进入回收站；保证已提交的运输状态活过进程重启。
+**职责：** 接收「包裹 + 地址」，按信道保序、按资源共享节流，以单 worker 串行执行站点，统一结算每次执行，直到包裹终结并留下相应死信记录；保证已提交的运输状态活过进程重启。
 
 **非职责：** 不认识消息内容、社交平台、聊天平台；不做抓取/渲染/发送策略；不加载业务配置；不依赖任何 web 框架；不解释 Renderer 的内部技术或凭证内容。
 
@@ -19,7 +19,7 @@
 | 信道 | 按**信道键**划分的保序范围，每个键一行调度投影 |
 | 资源键 | 入队时由包裹算出并随包裹冻结的不透明字符串，决定共享限流与冷却的边界 |
 | 站点 | 地址对应的处理函数 |
-| 回收站 | 地址 `dead-letter` 上的内建终态处理；持久死信记录不依赖可替换的通知逻辑 |
+| 死信记录 | 自动运输以 `DEAD` 终止时随包裹状态一起写入的持久审计记录，不是站点 |
 
 地址的粒度仍然是设计地基：`fetch:bilibili` 处理所有 B 站源，源是包裹里的参数。新增订阅产生新对象，不产生新处理类型，因此注册表可以在启动后冻结。
 
@@ -38,8 +38,8 @@ Waybill {
   content_hash: str          # 业务内容摘要，不含执行血缘与调度字段
   parent_id   : str | None   # 直接来源，供审计
   root_id     : str          # 后代预算根；新预算根的 root_id 是自己的 id
-  retry_of    : str | None   # 人工重投来源的死信包裹
-  requeue_from: str | None   # 创建重投根时宿主选定的接入点
+  redelivery_of: str | None  # 人工重投来源的死信包裹
+  restart_at   : str | None  # 创建重投根时宿主选定的接入点
   generation  : int          # 自动重试不增加，人工重投增加
   address     : str          # 当前目的地
   kind        : str          # 不透明标签，词汇归宿主
@@ -86,7 +86,7 @@ Receipt {
 
 `parent.derive(address=..., kind=..., variant=..., payload=...)` 构造子包裹。`variant` 是非空字符串，例如订阅身份。`child:` 后接 `[父 id, 地址, variant]` 的紧凑 ASCII 转义 JSON 的 SHA-256 小写十六进制摘要。相同输入在重跑或输出换序时仍得到相同 ID。载荷按业务内容单独计算摘要，因此相同输出身份改了内容仍能被 Store 检出。每一跳都用直接父件的 ID 派生下一件，血缘由 `parent_id` 串起。子件继承根、投递代和已途经路线，从等待和空尝试记录开始。宿主显式提供子件需要的 metadata。
 
-`route` 在每个新地址执行前追加。重试当前地址不重复追加；返回任何已经出现在 `route` 中的地址都构成循环，包括 `A → B → A`，以 `routing` 进死信。人工重投是新一代，重置当前执行路线，但通过 `retry_of` 保留完整审计关系。
+`route` 在每个新地址执行前追加。重试当前地址不重复追加；返回任何已经出现在 `route` 中的地址都构成循环，包括 `A → B → A`，以 `routing` 进死信。人工重投是新一代，重置当前执行路线，但通过 `redelivery_of` 保留完整审计关系。
 
 ## 5. 注册与依赖注入
 
@@ -129,7 +129,7 @@ await courier.post(parcel)
 3. 每个站点的依赖都能被注入器满足。
 4. 配置中的组件名都已注册，且每个源的抓取器 + 解析器配对成立。
 5. 声明共享同一资源画像的站点必须使用一致的资源级 pacing；不同画像应拆站点，不能用源轮询间隔冒充资源限流。
-6. `dead-letter` 的内建持久终态处理存在；通知观察者可替换，但不能替换耐久记录。
+6. `DEAD` 与脱敏死信记录在同一事务提交；`DELIVERED`、`CANCELLED` 和 `DROPPED` 不创建死信记录。通知观察者可替换，但不能替换耐久记录。死信记录不是站点，也不执行后续投递。
 
 DI 见 [ADR 0003](../adr/0003-di-open-vocabulary-closed-mechanism.md)。实例化 `DependencyDispatcher` 先生成不可变 `BindingPlan`，再由可插拔 `ValidationBackend` 聚合校验，成功后冻结，运行时直接执行已选定的调用计划。`BindingBackend` 负责参数匹配，`ValidationBackend` 负责全图可满足性；二者与执行器消费同一计划，不保留旧模块级 DI 或兼容入口。
 
@@ -271,35 +271,35 @@ pacing 分三类，不得互相覆盖：
 
 结算使用已存父件的路线与当前地址核对每个目标。返回途经地址时整批以 `routing` 拒绝，包含改用新预算根和重放已有 ID 的情形。新子件从这条已验证的父路线继续。普通无直接来源的站点输出在交接时补齐父 ID、父预算根与投递代。显式给出的直接来源须为当前父件，根须为继承的根或子件自身。
 
-## 10. 回收站与人工重投
+## 10. 死信记录与人工重投
 
-进入回收站是一个数据库状态迁移：原包裹 `DEAD`、耐久死信记录与 head 推进必须同事务完成。每条死信至少携带：
+死信记录是包裹以 `DEAD` 结算时一同写入的脱敏审计记录，不是站点或额外投递阶段。原包裹 `DEAD`、死信记录与 head 推进必须同事务完成。每条死信至少携带：
 
 - `stage`、`attempt_count`、`last_error`、`last_error_kind`；
 - 原包裹 id、血缘、当前地址与路线游标；
 - 可安全展示的上下文；secret 与凭证原文不得进入。
 
-可替换的回收站观察者负责通知或额外投影，不能删除内建耐久记录。观察者失败只记日志和指标，不再生成新死信，也不改变原包裹已经持久化的 `DEAD`。若数据库本身不可用，结算不提交、head 不推进；调度器使用有界本地退避避免热循环并主动告警。
+宿主可在提交后的观察者中发送通知或建立额外投影，但它不能删除内建耐久记录，也不参与运输结算。观察者失败只记日志和指标，不会再生成新死信，也不改变原包裹已经持久化的 `DEAD`。若数据库本身不可用，结算不提交、head 不推进；调度器使用有界本地退避避免热循环并主动告警。
 
-**人工重投为一条死信创建一个新预算根。** 原包裹保留 `DEAD` 和死亡时的凭据。死信的 `stage` 取自死亡面单的站点路由，`outcome_unknown` 保留该代曾有过不可知结果的事实。成功重投只在原死信上补记去向 `requeued_to`。
+**人工重投为一条死信创建一个新预算根。** 原包裹保留 `DEAD` 和死亡时的凭据。死信的 `stage` 取自死亡面单的站点路由，`outcome_unknown` 保留该代曾有过不可知结果的事实。成功重投只在原死信上补记去向 `successor_id`。
 
-宿主在重投时传入确定性新 ID、接入点 `requeue_from`、目标站点路由和该阶段所需的载荷，可按需附上 metadata 和业务摘要。例如从发送退回渲染时可写：
+宿主在重投时传入确定性新 ID、重新进入点 `restart_at`、目标站点路由和该阶段所需的载荷，可按需附上 metadata 和业务摘要。例如从发送退回渲染时可写：
 
 ```python
 from courier.station import Route
 
-successor = await courier.requeue(
-    dead_id, new_id="report:42:g1", requeue_from="render", route=Route("render:basic", "report"), payload=report
+successor = await courier.redeliver(
+    dead_id, new_id="report:42:g1", restart_at="render", route=Route("render:basic", "report"), payload=report
 )
 ```
 
-Store 先读取原死信。已有 `requeued_to` 时直接返回该后继包裹的当前快照，即使另一个请求选择了不同接入点。首次重投才调用 `DeadLetter.repack(*, new_id, requeue_from, route, payload, now, metadata=None, content_hash=None)` 构造候选包裹。原死信提供血缘，`retry_of` 指向原包裹，`generation` 加一。新根的 `root_id` 等于新 ID，`parent_id` 留空，创建时间取 `now`，凭据从 `waiting`、空路线、零次尝试开始。
+Store 先读取原死信。已有 `successor_id` 时直接返回该后继包裹的当前快照，即使另一个请求选择了不同接入点。首次重投才调用 `DeadLetter.repack(*, new_id, restart_at, route, payload, now, metadata=None, content_hash=None)` 构造候选包裹。原死信提供血缘，`redelivery_of` 指向原包裹，`generation` 加一。新根的 `root_id` 等于新 ID，`parent_id` 留空，创建时间取 `now`，凭据从 `waiting`、空路线、零次尝试开始。
 
-`repack` 是纯构造。Store 负责检查新 ID 未被占用（包括同 ID 同摘要的情况），按新包裹选择并冻结信道与资源，在一次条件写入中登记原死信去向并将新根入队。并发重投以首先提交的后继为准。路由、选择器或写入失败时，死信仍可重投。
+`repack` 是纯构造。Store 负责检查新 ID 未被占用（包括同 ID 同摘要的情况），按新包裹选择并冻结信道与资源，在一次条件写入中登记原死信的 `successor_id` 并将新根入队。并发重投以首先提交的后继为准。路由、选择器或写入失败时，死信仍可重投。
 
-`retry_of` 标识新代根。新建带 `retry_of` 的包裹须经 `requeue`。普通入队与站点输出仍按同 ID 同摘要规则处理已存在包裹的重放。`courier.requeue` 在独立提交后唤醒调度器。业务需与重投共享事务时，宿主用相同的重投字段调用 `store.requeue` 并显式传入 `now=now, connection=conn`，使用返回的实际新代更新业务引用，提交后调用 `courier.wake()`。
+`redelivery_of` 标识新代根。新建带 `redelivery_of` 的包裹须经 `redeliver`。普通入队与站点输出仍按同 ID 同摘要规则处理已存在包裹的重放。`courier.redeliver` 在独立提交后唤醒调度器。业务需与重投共享事务时，宿主用相同的重投字段调用 `store.redeliver` 并显式传入 `now=now, connection=conn`，使用返回的实际新代更新业务引用，提交后调用 `courier.wake()`。
 
-bison 根据死亡阶段、必要快照和当前有效计划选择 `requeue_from = fetch | parse | render | send`，规则见 [bison §8](./0002-bison.md)。只有继续复用原 artifact 的 send 重投才在重投事务中复制 artifact_ref，退回 render 的路径按正常文件发布协议后建引用。
+bison 根据死亡阶段、必要快照和当前有效计划选择 `restart_at = fetch | parse | render | send`，规则见 [bison §8](./0002-bison.md)。只有继续复用原 artifact 的 send 重投才在重投事务中复制 artifact_ref，退回 render 的路径按正常文件发布协议后建引用。
 
 ## 11. 存储与事务组合
 

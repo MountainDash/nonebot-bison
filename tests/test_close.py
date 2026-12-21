@@ -55,8 +55,8 @@ async def test_close_drains_current_delivery_rejects_intake_and_preserves_host(
             with pytest.raises(RuntimeError):
                 _ = await service.post_many((_parcel("late"),))
             with pytest.raises(RuntimeError):
-                _ = await service.requeue(
-                    "dead", new_id="late", route=Route("send", "post"), requeue_from="send", payload=None
+                _ = await service.redeliver(
+                    "dead", new_id="late", route=Route("send", "post"), restart_at="send", payload=None
                 )
             with pytest.raises(RuntimeError):
                 _ = await service.dispatch_one()

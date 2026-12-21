@@ -76,7 +76,7 @@ async def test_redelivery_behind_a_waiting_head_preserves_its_projection(backed_
     store = backed_off_head
     dead = _parcel("dead").model_copy(update={"receipt": Receipt(state=Dead())})
     _ = await store.enqueue(dead)
-    _ = await store.requeue(dead.id, new_id="g1", requeue_from="send", route=_SEND, payload="again", now=_UNTIL)
+    _ = await store.redeliver(dead.id, new_id="g1", restart_at="send", route=_SEND, payload="again", now=_UNTIL)
     assert await store.lane("room") == _HEAD
 
 

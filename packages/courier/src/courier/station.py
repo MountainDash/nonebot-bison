@@ -8,7 +8,7 @@ from typing import Literal, NamedTuple, NotRequired, Protocol, Self, TypedDict, 
 
 from anyio import to_thread
 
-from .di import BoundCall, DependencyDispatcher, DependencyValidationError, PreparedCall
+from .di import BoundCall, DependencyDispatcher, DependencyKey, DependencyValidationError, PreparedCall
 from .parcel import ErrorKind, Parcel, Waybill
 
 __all__ = [
@@ -147,6 +147,10 @@ class Station:
     min_interval: timedelta
     side_effecting: bool
 
+    @property
+    def needs(self) -> tuple[DependencyKey, ...]:
+        return self._call.needs
+
     async def bind(self, parcel: Parcel) -> BoundCall[Output]:
         return await self._call.bind(parcel)
 
@@ -208,6 +212,10 @@ class Registry:
     @property
     def resources(self) -> Mapping[Route, AdmissionSelector]:
         return MappingProxyType(self._selectors)
+
+    @property
+    def sealed(self) -> bool:
+        return self._sealed
 
     @overload
     def register(self, address: str, station: _Target, **options: Unpack[_Options]) -> None: ...

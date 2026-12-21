@@ -209,10 +209,10 @@ async def test_handoff_and_redelivery_select_keys_once_per_new_parcel(factory: S
     assert (row.lane, row.resource) == ("A", "G")
     _ = await store.settle(Settlement(row.parcel.model_copy(update={"receipt": Receipt(state=Dead())})))
     for _ in range(2):
-        successor = await store.requeue(
+        successor = await store.redeliver(
             child.id,
             new_id="again",
-            requeue_from="send",
+            restart_at="send",
             route=route,
             payload="post",
             metadata={"source": "B", "room": "H"},

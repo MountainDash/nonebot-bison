@@ -135,7 +135,7 @@ class DeadLetter:
     attempt_count: int
     last_failure: Failure | None
     outcome_unknown: bool = False
-    requeued_to: str | None = None
+    successor_id: str | None = None
 
     @property
     def stage(self) -> station.Route:
@@ -158,16 +158,16 @@ class DeadLetter:
         self,
         *,
         new_id: str,
-        requeue_from: str,
+        restart_at: str,
         route: station.Route,
         payload: JsonValue,
         now: datetime,
         metadata: dict[str, JsonValue] | None = None,
         content_hash: str | None = None,
     ) -> Parcel:
-        """Build a fresh candidate from the host's inputs. Only requeue can admit it and record its id."""
-        if not requeue_from:
-            raise ValueError("a redelivery requires a requeue_from entry point")
+        """Build a fresh candidate from host inputs; only redeliver can admit and link it."""
+        if not restart_at:
+            raise ValueError("a redelivery requires a restart_at entry point")
         return Parcel.new(
             id=new_id,
             address=route.address,
@@ -175,8 +175,8 @@ class DeadLetter:
             payload=payload,
             metadata=metadata,
             content_hash=content_hash,
-            retry_of=self.parcel_id,
-            requeue_from=requeue_from,
+            redelivery_of=self.parcel_id,
+            restart_at=restart_at,
             generation=self.waybill.generation + 1,
             created_at=now,
         )
@@ -224,8 +224,8 @@ class Store[ParcelT](Protocol):
 
         Same id with same content_hash returns ``ALREADY_EXISTS`` without altering stored
         lineage; same id with a different content_hash must raise ``ParcelConflictError``
-        (do not swallow conflicts with ``ON CONFLICT DO NOTHING``). New roots carrying retry_of must go through
-        requeue so their source dead letter records the successor in the same transaction.
+        (do not swallow conflicts with ``ON CONFLICT DO NOTHING``). New roots carrying redelivery_of must go through
+        redeliver so their source dead letter records the successor in the same transaction.
         """
         ...
 
@@ -269,12 +269,12 @@ class Store[ParcelT](Protocol):
         """
         ...
 
-    async def requeue(
+    async def redeliver(
         self,
         dead_id: str,
         *,
         new_id: str,
-        requeue_from: str,
+        restart_at: str,
         route: station.Route,
         payload: JsonValue,
         now: datetime,
@@ -284,7 +284,7 @@ class Store[ParcelT](Protocol):
     ) -> ParcelT:
         """Atomically link the dead letter to a fresh waiting root and admit it under a newly selected resource.
 
-        The new root records retry_of=dead_id, generation+1 and the host's entry point. Return its detached
+        The new root records redelivery_of=dead_id, generation+1 and the host's restart point. Return its detached
         snapshot. Once linked, return the recorded successor even if the request supplies a different plan.
         A missing dead letter, occupied new id or failed admission leaves both sides untouched.
         """

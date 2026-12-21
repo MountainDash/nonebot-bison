@@ -54,7 +54,7 @@ def test_repack_builds_a_detached_candidate_with_host_inputs_and_source_lineage(
     metadata: dict[str, JsonValue] = {"account": "rotated"}
     candidate = letter.repack(
         new_id="new",
-        requeue_from="render",
+        restart_at="render",
         route=_RENDER,
         payload={"report": 42},
         metadata=metadata,
@@ -70,17 +70,17 @@ def test_repack_builds_a_detached_candidate_with_host_inputs_and_source_lineage(
         metadata={"account": "rotated"},
         content_hash="host:report:42",
         root_id="new",
-        retry_of=old.id,
+        redelivery_of=old.id,
         generation=1,
-        requeue_from="render",
+        restart_at="render",
         created_at=_NOW,
     )
     assert candidate.receipt == Receipt() and candidate.waybill.parent_id is None
     assert Parcel.model_validate_json(candidate.model_dump_json()) == candidate
-    assert letter.requeued_to is None and letter.outcome_unknown
+    assert letter.successor_id is None and letter.outcome_unknown
 
 
-async def test_concurrent_requeue_commits_one_successor_and_returns_its_detached_snapshot(
+async def test_concurrent_redeliver_commits_one_successor_and_returns_its_detached_snapshot(
     factory: StoreFactory,
 ) -> None:
     selected: list[str] = []
@@ -96,28 +96,28 @@ async def test_concurrent_requeue_commits_one_successor_and_returns_its_detached
     before = await store.dead_letter(old.id)
     assert before is not None and before.stage == _SEND and before.attempt_count == 3 and before.outcome_unknown
     metadata: dict[str, JsonValue] = {"account": "rotated"}
-    requests = partial(boundary.requeue, old.id, now=_NOW, metadata=metadata)
+    requests = partial(boundary.redeliver, old.id, now=_NOW, metadata=metadata)
     first, racing = await asyncio.gather(
-        requests(new_id="new-render", requeue_from="render", route=_RENDER, payload={"report": 42}),
-        requests(new_id="new-send", requeue_from="send", route=_SEND, payload="old artifact", content_hash="host:42"),
+        requests(new_id="new-render", restart_at="render", route=_RENDER, payload={"report": 42}),
+        requests(new_id="new-send", restart_at="send", route=_SEND, payload="old artifact", content_hash="host:42"),
     )
     assert first == racing
     loser = "new-send" if first.id == "new-render" else "new-render"
     if first.id == "new-render":
-        assert (first.waybill.requeue_from, Route.from_waybill(first.waybill), first.payload) == (
+        assert (first.waybill.restart_at, Route.from_waybill(first.waybill), first.payload) == (
             "render",
             _RENDER,
             {"report": 42},
         )
     else:
         assert first.id == "new-send" and first.waybill.content_hash == "host:42"
-        assert (first.waybill.requeue_from, Route.from_waybill(first.waybill), first.payload) == (
+        assert (first.waybill.restart_at, Route.from_waybill(first.waybill), first.payload) == (
             "send",
             _SEND,
             "old artifact",
         )
     assert selected == [old.id, first.id]
-    assert await store.dead_letter(old.id) == replace(before, requeued_to=first.id)
+    assert await store.dead_letter(old.id) == replace(before, successor_id=first.id)
     assert await store.read(old.id) == StoredParcel(old, "account:old", "account:old")
     assert await boundary.parcel_status([loser]) == {loser: None}
     expected = first.model_copy(deep=True)
@@ -134,19 +134,19 @@ async def test_concurrent_requeue_commits_one_successor_and_returns_its_detached
     )
     _ = await boundary.settle(Settlement(finished))
     # Even invalid new inputs must not cause another candidate to be built or a resource to be selected.
-    assert await requests(new_id=loser, requeue_from="", route=Route("missing", "report"), payload=None) == finished
+    assert await requests(new_id=loser, restart_at="", route=Route("missing", "report"), payload=None) == finished
     assert selected == [old.id, first.id]
-    second = await boundary.requeue(
+    second = await boundary.redeliver(
         first.id,
         new_id="g2",
-        requeue_from="render",
+        restart_at="render",
         route=_RENDER,
         payload={"report": 42},
         metadata={"account": "refreshed"},
         now=_NOW + timedelta(days=1),
     )
-    assert (second.waybill.retry_of, second.waybill.generation, second.waybill.root_id) == (first.id, 2, second.id)
-    assert await store.dead_letter(old.id) == replace(before, requeued_to=first.id)
+    assert (second.waybill.redelivery_of, second.waybill.generation, second.waybill.root_id) == (first.id, 2, second.id)
+    assert await store.dead_letter(old.id) == replace(before, successor_id=first.id)
 
 
 async def test_failed_or_colliding_new_root_leaves_the_dead_letter_available(
@@ -156,26 +156,26 @@ async def test_failed_or_colliding_new_root_leaves_the_dead_letter_available(
     old = _original()
     _ = await store.enqueue(old)
     before = await store.dead_letter(old.id)
-    assert before is not None and before.requeued_to is None
+    assert before is not None and before.successor_id is None
     with pytest.raises(StoreError, match="unused parcel id"):
-        _ = await store.requeue(
-            old.id, new_id=old.id, requeue_from="render", route=_RENDER, payload=old.payload, now=_NOW
+        _ = await store.redeliver(
+            old.id, new_id=old.id, restart_at="render", route=_RENDER, payload=old.payload, now=_NOW
         )
     with pytest.raises(ParcelConflictError):
-        _ = await store.requeue(old.id, new_id=old.id, requeue_from="render", route=_RENDER, payload=None, now=_NOW)
+        _ = await store.redeliver(old.id, new_id=old.id, restart_at="render", route=_RENDER, payload=None, now=_NOW)
     with pytest.raises(StoreError, match="unregistered"):
-        _ = await store.requeue(
-            old.id, new_id="g1", requeue_from="render", route=Route("render:missing", "report"), payload=None, now=_NOW
+        _ = await store.redeliver(
+            old.id, new_id="g1", restart_at="render", route=Route("render:missing", "report"), payload=None, now=_NOW
         )
     with faults.after_lane("render"), pytest.raises(OSError):
-        _ = await store.requeue(
-            old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}, now=_NOW
+        _ = await store.redeliver(
+            old.id, new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42}, now=_NOW
         )
     assert await store.dead_letter(old.id) == before
     assert await store.parcel_status(["g1"]) == {"g1": None}
     assert await store.lane("render") is None
-    new = await store.requeue(
-        old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}, now=_NOW
+    new = await store.redeliver(
+        old.id, new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42}, now=_NOW
     )
     assert await store.read(new.id) == StoredParcel(new, "render", "render")
 
@@ -189,8 +189,8 @@ async def test_only_a_dead_letter_can_authorize_redelivery(
     _ = await store.enqueue(other)
     for id_ in ("absent", other.id):
         with pytest.raises(StoreError, match="dead letter"):
-            _ = await store.requeue(
-                id_, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}, now=_NOW
+            _ = await store.redeliver(
+                id_, new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42}, now=_NOW
             )
     assert await store.parcel_status(["g1"]) == {"g1": None}
     assert (await store.read(other.id)).parcel == other
@@ -200,12 +200,12 @@ async def test_intake_and_relay_cannot_open_another_generation_for_the_same_dead
     store = factory({_SEND: lambda _: "room", _RENDER: lambda _: "render"})
     old = _original()
     _ = await store.enqueue(old)
-    new = await store.requeue(
-        old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}, now=_NOW
+    new = await store.redeliver(
+        old.id, new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42}, now=_NOW
     )
     assert await store.enqueue(new) is EnqueueOutcome.ALREADY_EXISTS
     extra = new.model_copy(update={"id": "extra", "waybill": new.waybill.model_copy(update={"root_id": "extra"})})
-    with pytest.raises(StoreError, match="requeue"):
+    with pytest.raises(StoreError, match="redeliver"):
         _ = await store.enqueue(extra)
     parent = new.model_copy(update={"receipt": Receipt(state=Delivered())})
     _ = await store.settle(Settlement(parent, (extra,)))
@@ -213,7 +213,7 @@ async def test_intake_and_relay_cannot_open_another_generation_for_the_same_dead
     assert letter is not None and letter.last_failure is not None and letter.last_failure.kind is ErrorKind.PERMANENT
     assert await store.parcel_status([extra.id]) == {extra.id: None}
     assert (
-        await store.requeue(old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}, now=_NOW)
+        await store.redeliver(old.id, new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42}, now=_NOW)
         == (await store.read(new.id)).parcel
     )
 
@@ -237,7 +237,7 @@ async def test_courier_wakes_the_scheduler_only_after_admitting_a_redelivery(fac
     store = factory(registry.resources)
     courier = Courier(store, registry, logger=logger, now=lambda: now, automated=False)
     with pytest.raises(RuntimeError, match="not ready"):
-        _ = await courier.requeue(old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42})
+        _ = await courier.redeliver(old.id, new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42})
     with anyio.fail_after(3):
         async with anyio.create_task_group() as host:
             await courier.start(host)
@@ -257,13 +257,13 @@ async def test_courier_wakes_the_scheduler_only_after_admitting_a_redelivery(fac
 
             _ = host.start_soon(observe)
             with pytest.raises(StoreError):
-                _ = await courier.requeue(
-                    "absent", new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}
+                _ = await courier.redeliver(
+                    "absent", new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42}
                 )
             await anyio.wait_all_tasks_blocked()
             assert not notified.is_set()
-            successor = await courier.requeue(
-                old.id, new_id="g1", requeue_from="render", route=_RENDER, payload={"report": 42}
+            successor = await courier.redeliver(
+                old.id, new_id="g1", restart_at="render", route=_RENDER, payload={"report": 42}
             )
             await notified.wait()
             assert successor.waybill.created_at == _NOW and successor.receipt == Receipt()
@@ -276,5 +276,5 @@ async def test_courier_wakes_the_scheduler_only_after_admitting_a_redelivery(fac
             host.cancel_scope.cancel()
     assert calls == [old.id, "g1"] and (await store.read("g1")).parcel.receipt.state == Delivered()
     letter = await store.dead_letter(old.id)
-    assert letter is not None and letter.requeued_to == "g1" and letter.attempt_count == 1
+    assert letter is not None and letter.successor_id == "g1" and letter.attempt_count == 1
     assert letter.last_failure is not None and letter.last_failure.kind is ErrorKind.CREDENTIAL

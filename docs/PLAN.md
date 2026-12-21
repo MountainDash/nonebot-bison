@@ -22,7 +22,7 @@
 详细语义以三份规格与 ADR 为权威，本计划只引用验收所需规则，不再复制完整定义：
 
 - **交付**：at-least-once，无未报告损失；唯一重复例外是 timeout/disconnect/crash 导致的 `outcome_unknown`，按原投递代重入。
-- **终态与重投**：`DEAD / DROPPED / CANCELLED` 不得混算；重投以 `retry_of / requeue_from / generation` 创建新预算根，按计划选择接入点并处理 artifact。
+- **终态与重投**：`DEAD / DROPPED / CANCELLED` 不得混算；重投以 `redelivery_of / restart_at / generation` 创建新预算根，按计划选择接入点并处理 artifact。
 - **顺序**：只承诺同一 Source、Subscription、`effective_revision` 内保序；扇出必须有序，in-flight 或结果不可知的发送不得误取消、误丢弃。
 - **身份**：轮询、稳定内容身份与独立游标分离；`content_hash` 排除执行血缘，同 ID 不同内容不得静默吞掉。
 - **资源**：信道键与资源键在入队时分别冻结且不含 secret；`resource_available_at` 跨 head/重启保留；轮换只影响新根，重投才重算存量资源。
@@ -70,7 +70,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 5 | 为按包裹冻结资源实现内存 Store、resource selector、入队幂等及同 ID 冲突检测 | 4 |
 | 6 | 为消除父子状态分叉实现统一内存 `settle`、lane 调度投影及业务拒绝提交父 DEAD/存储故障全回滚分路 | 5 |
 | 7 | 为有界进度实现 `courier.start(host_tg)` 就绪握手、单 worker、标记 `phase=executing` 的短事务、调度/执行分离、公平选择、单次投递超时、跨 head 的 `resource_available_at` 与可注入时钟 | 4b,6 |
-| 8 | 为统一失败终态实现精确重试、错误分类、死信记录及以 `retry_of / requeue_from / generation` 关联原死信的新预算根重投 | 7 |
+| 8 | 为统一失败终态实现精确重试、错误分类、死信记录及以 `redelivery_of / restart_at / generation` 关联原死信的新预算根重投 | 7 |
 | 9 | 为可重入扇出实现有序 `post_many`、稳定派生 ID、原子去重与逐输出业务校验 | 8 |
 | 10 | 为限制乘性路由实现可重设预算根、原子额度预留、直接与间接循环检测 | 9 |
 | 11 | 为安全停止实现 `close()` 状态机、closing 拒绝 `post()` 与 cancel-and-await | 10 |
@@ -117,7 +117,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 44 | 为持久呈现运行事实扩展 inspect 的缺口、`DROPPED`、重投、artifact/GC 与降级投影 | 43 |
 | 45 | 为阻止跨群越权实现 JWT 对象级 ACL、默认拒绝矩阵、安全审计与全出口脱敏 | 44 |
 | 46 | 为提供受控读接口挂载同进程网页与按权限过滤的 inspect API | 45 |
-| 47 | 为提供幂等管理动作实现暂停/恢复、超管刷新名字与重投 API：以 `retry_of` 创建新预算根，按计划选择 `requeue_from`，共享死信逐成员过滤，且仅复用旧 artifact 时立即复制 ref | 46 |
+| 47 | 为提供幂等管理动作实现暂停/恢复、超管刷新名字与重投 API：以 `redelivery_of` 创建新预算根，按计划选择 `restart_at`，共享死信逐成员过滤，且仅复用旧 artifact 时立即复制 ref | 46 |
 | 48 | 为区分通知事实与送达实现持久红点、best-effort 私聊、去重聚合及失败记录 | 47 |
 | 49 | 为呈现运维工作流实现信道/死信/缺口/丢弃页面与三个管理动作；更大前端改动另拆 PR | 48 |
 | 50 | 为验证上线运维面执行越权反例、脱敏、SLO、通知与 M6 验收（只补验收） | 49 |
@@ -156,7 +156,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 
 **产出**
 
-- 可 JSON 往返的 Parcel/Receipt：`content_hash / root_id / parent_id / route / retry_of / generation`、运输阶段（`waiting / held / executing`）与 `outcome_unknown` 及明确状态；`requeue_from` 是宿主选择的接入点，业务 `effective_revision` 由 bison 在 M4 合成并放入执行计划与载荷，不进入 courier 通用词汇。
+- 可 JSON 往返的 Parcel/Receipt：`content_hash / root_id / parent_id / route / redelivery_of / generation`、运输阶段（`waiting / held / executing`）与 `outcome_unknown` 及明确状态；`restart_at` 是宿主选择的重新进入点，业务 `effective_revision` 由 bison 在 M4 合成并放入执行计划与载荷，不进入 courier 通用词汇。
 - `DELIVERING / DELIVERED / DEAD / CANCELLED / DROPPED`；后两种在内存模型中先定义，业务触发分别在 M3/M4 接线。
 - 单 worker、调度与执行分离、超时取消、公平轮转、统一 settle；`resource_available_at` 独立于 head 保存资源级等待。
 - 每站总计最多 3 次调用，退避 5s/30s；`Retry-After` 与 jitter 不互相绕过。
@@ -172,7 +172,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 4. **统一 settle**：对 `None`、单子、多子、重试、死信分别注入失败，父 Receipt、head、子行与调度状态不出现分叉；业务校验拒绝提交父 DEAD，存储异常全回滚且父不得 DEAD。
 5. **重试**：总调用 3 次，退避为 5s/30s；`Retry-After` 取较大者，jitter 不低于它。
 6. **错误分类**：`permanent`、地址/kind `routing`、预算超限立即死信；`credential` 不盲目重试；只有 `transient` 消耗自动预算。
-7. **死信重投**：原行保持 `DEAD`，重投产生新 ID、新预算根与 `retry_of / requeue_from / generation`；并发重投只有一个新代，原记录指向它。
+7. **死信重投**：原行保持 `DEAD`，重投产生新 ID、新预算根与 `redelivery_of / restart_at / generation`；并发重投只有一个新代，原记录指向它。
 8. **扇出原子性**：第 7 个输出无效时，全部子包裹不写但父 DEAD 正常提交；第 7 个子行存储写失败时，前 6 个与父 DEAD/settle 全部不可见。同父重跑不重复，同 ID 不同内容报冲突；业务游标的事务验收在 M3。
 9. **循环**：直接自环与 `A→B→A` 都以 `routing` 死信；重试不会伪造路由历史。
 10. **预算**：200 个合法订阅的多跳扇出不因默认预算误伤；超额整批不写且父死信，重试去重不重复扣额度。
@@ -300,7 +300,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 - 在既有六项指标外补充 `send_outcome`、条件端到端延迟、补抓缺口、积压丢弃、artifact 缺失/GC/背压、重投、调度心跳与关闭结果。
 - 结构化日志携带 root/parcel/source/subscription/destination/不透明 resource，不携带 secret。
 - 对象级 ACL、默认拒绝、安全审计、全出口脱敏与按权限过滤的 inspect。
-- 暂停/恢复、超管刷新 Source 名字、新代重投三个受控写操作；重投以 `retry_of` 创建新预算根，记录 `requeue_from` 并比较原/当前 `effective_revision` 与执行计划，send 死信在 Renderer 或渲染计划变化时回 render，只有复用旧 artifact 才立即复制 ref。
+- 暂停/恢复、超管刷新 Source 名字、新代重投三个受控写操作；重投以 `redelivery_of` 创建新预算根，记录 `restart_at` 并比较原/当前 `effective_revision` 与执行计划，send 死信在 Renderer 或渲染计划变化时回 render，只有复用旧 artifact 才立即复制 ref。
 - 持久红点与 best-effort 私聊通知；信道、死信、缺口、丢弃和管理动作页面。
 
 **验收**
@@ -308,7 +308,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 1. A 群管理员不能读取、暂停或重投 B 群对象；共享上游死信、channels、components、resource 与配置仅超管可见。
 2. 未授权对象按不可见处理并留下安全审计；非白名单写操作按授权矩阵拒绝，正常 GET 不被笼统写成「其余全部 403」。
 3. resource、inspect、日志、异常、死信、指标和 dry-run 均不泄漏 cookie/token；数据库文件与备份按高敏边界保护。
-4. 重投创建带 `retry_of / requeue_from` 的新预算根与新代，并发点击只成功一次；Parser/Enricher 计划未变时从原失败 step 续跑且不重新 Fetch，计划变化时进入最早变化 step；send 死信的 Renderer 或渲染计划已变时回 render。仅复用旧 artifact 的路径立即复制 ref，回 render 的路径不提前复制；共享上游死信过滤无权限/已删除成员并采用全组最早必要接入点。暂停/恢复幂等，只有超管能刷新共享 Source 名字。
+4. 重投创建带 `redelivery_of / restart_at` 的新预算根与新代，并发点击只成功一次；Parser/Enricher 计划未变时从原失败 step 续跑且不重新 Fetch，计划变化时进入最早变化 step；send 死信的 Renderer 或渲染计划已变时回 render。仅复用旧 artifact 的路径立即复制 ref，回 render 的路径不提前复制；共享上游死信过滤无权限/已删除成员并采用全组最早必要接入点。暂停/恢复幂等，只有超管能刷新共享 Source 名字。
 5. 指标能计算确认口径下的 p95，并分别呈现重试、补抓、暂停、积压和降级，不通过删样本美化结果。
 6. 每次 `DROPPED`、补抓缺口、artifact 缺失、GC 背压与人工重投均可从 inspect 解释。
 7. 死信通知分别记录已生成、已尝试、已确认送达；私聊失败不递归死信，持久红点仍存在。

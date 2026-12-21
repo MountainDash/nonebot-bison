@@ -105,7 +105,7 @@ class _UnknownRoute(StoreError):
     """No resource selector is registered for this address and kind."""
 
 
-class _RequeueRequired(StoreError):
+class _RedeliveryRequired(StoreError):
     """Only a conditional dead-letter write can open a redelivery generation."""
 
 
@@ -133,7 +133,7 @@ class MemoryStore(Store[Parcel]):
         self._state: _State = _State()
 
     def _select_for_new(
-        self, state: _State, parcel: Parcel, *, requeue: bool = False
+        self, state: _State, parcel: Parcel, *, redelivery: bool = False
     ) -> station.AdmissionSelector | None:
         if (existing := state.rows.get(parcel.id)) is not None:
             stored_hash = existing.parcel.waybill.content_hash
@@ -141,8 +141,8 @@ class MemoryStore(Store[Parcel]):
                 raise ParcelConflictError(parcel.id, stored_hash, parcel.waybill.content_hash)
             return None
 
-        if parcel.waybill.retry_of is not None and not requeue:
-            raise _RequeueRequired("admit a redelivery root through requeue")
+        if parcel.waybill.redelivery_of is not None and not redelivery:
+            raise _RedeliveryRequired("admit a redelivery root through redeliver")
         select = self._resources.get(station.Route.from_waybill(parcel.waybill))
         if select is None:
             raise _UnknownRoute("unregistered address and kind")
@@ -251,7 +251,7 @@ class MemoryStore(Store[Parcel]):
                 select = self._select_for_new(draft, child)
             except _UnknownRoute:
                 return Failure(kind=ErrorKind.ROUTING, message=f"output {position}: unregistered address and kind")
-            except _RequeueRequired:
+            except _RedeliveryRequired:
                 return Failure(
                     kind=ErrorKind.PERMANENT, message=f"output {position}: redelivery requires a dead letter"
                 )
@@ -325,12 +325,12 @@ class MemoryStore(Store[Parcel]):
         return result
 
     @override
-    async def requeue(
+    async def redeliver(
         self,
         dead_id: str,
         *,
         new_id: str,
-        requeue_from: str,
+        restart_at: str,
         route: station.Route,
         payload: JsonValue,
         now: datetime,
@@ -341,25 +341,25 @@ class MemoryStore(Store[Parcel]):
         _require_local(connection)
         letter = self._state.dead_letters.get(dead_id)
         if letter is None:
-            raise StoreError("requeue requires an existing dead letter")
-        if letter.requeued_to is not None:
-            return self._state.rows[letter.requeued_to].parcel.model_copy(deep=True)
+            raise StoreError("redeliver requires an existing dead letter")
+        if letter.successor_id is not None:
+            return self._state.rows[letter.successor_id].parcel.model_copy(deep=True)
 
         parcel = letter.repack(
             new_id=new_id,
-            requeue_from=requeue_from,
+            restart_at=restart_at,
             route=route,
             payload=payload,
             metadata=metadata,
             content_hash=content_hash,
             now=now,
         )
-        select = self._select_for_new(self._state, parcel, requeue=True)
+        select = self._select_for_new(self._state, parcel, redelivery=True)
         if select is None:
-            raise StoreError("requeue requires an unused parcel id")
+            raise StoreError("redeliver requires an unused parcel id")
         draft = self._state.fork()
         draft.write_row(StoredParcel.admit(parcel, select))
-        draft.dead_letters[dead_id] = replace(letter, requeued_to=parcel.id)
+        draft.dead_letters[dead_id] = replace(letter, successor_id=parcel.id)
         result = parcel.model_copy(deep=True)
         self._state = draft
         return result

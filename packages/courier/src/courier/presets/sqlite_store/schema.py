@@ -67,7 +67,7 @@ class DeadLetterRow(_Base):
     attempt_count: Mapped[int] = mapped_column()
     last_failure: Mapped[str | None] = mapped_column()
     outcome_unknown: Mapped[bool] = mapped_column()
-    requeued_to: Mapped[str | None] = mapped_column()
+    successor_id: Mapped[str | None] = mapped_column()
 
 
 class SchemaVersionRow(_Base):

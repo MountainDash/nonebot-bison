@@ -208,12 +208,12 @@ class Courier:
             self.wake()
         return outcomes
 
-    async def requeue(
+    async def redeliver(
         self,
         dead_id: str,
         *,
         new_id: str,
-        requeue_from: str,
+        restart_at: str,
         route: station.Route,
         payload: JsonValue,
         metadata: dict[str, JsonValue] | None = None,
@@ -221,10 +221,10 @@ class Courier:
     ) -> Parcel:
         """Return the dead letter's committed successor and wake the scheduler."""
         self._service.require_running()
-        successor = await self._store.requeue(
+        successor = await self._store.redeliver(
             dead_id,
             new_id=new_id,
-            requeue_from=requeue_from,
+            restart_at=restart_at,
             route=route,
             payload=payload,
             metadata=metadata,

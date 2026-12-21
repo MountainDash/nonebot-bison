@@ -22,7 +22,7 @@ dependencies = [
   "yarl>=1.11.1",
   "hishel<1.0.0,>=0.0.30",
   "expiringdictx<2.0.0,>=1.1.0",
-  "rapidfuzz<4.0.0,>=3.9.7",
+  "rapidfuzz<4.0.2,>=4.0.1",
   "nonebot-plugin-prometheus>=0.4.1",
 ]
 name = "nonebot-bison"

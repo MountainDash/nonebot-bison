@@ -67,7 +67,7 @@ test = [
   "pytest-xdist[psutil]<4.0.0,>=3.6.1",
   "respx<0.23.0,>=0.22.0",
   "freezegun<2.0.0,>=1.5.1",
-  "pytz>=2025.1",
+  "pytz>=2026.6",
 ]
 
 [project.optional-dependencies]

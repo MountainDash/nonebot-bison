@@ -80,7 +80,9 @@ from courier.store import DeadLetter, Lane, StoredParcel, WaitingHead
 assert not any(name == 'courier.presets' or name.startswith('courier.presets.') for name in sys.modules)
 
 import courier.presets.memory_store
-forbidden = ('nonebot', 'entari', 'launart', 'satori')
+from courier.presets.sqlite_store.schema import metadata, check_schema_version, install_schema
+assert 'courier_parcels' in metadata.tables
+forbidden = ('nonebot', 'entari', 'launart', 'satori', 'alembic')
 loaded = [name for name in sys.modules if name.lower().startswith(forbidden)]
 assert not loaded, loaded
 """

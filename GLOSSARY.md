@@ -109,7 +109,7 @@ _Avoid_: 当前订阅列表, 抓取计划
 _Avoid_: 全局版本, 插件加载顺序, 当前配置
 
 **目的地 (Destination)**:
-最终接收内容的聊天位置，例如一个群或一个私聊。
+最终接收内容的可发送位置，例如群、私聊、频道或 Webhook。
 _Avoid_: 目标, target, 用户, user, 会话, session
 
 **抓取器 (Fetcher)**:
@@ -141,7 +141,7 @@ _Avoid_: 消息, MessageSegment, UniMessage, 消息段
 _Avoid_: 投递失败, 静默丢弃
 
 **发送器 (Sender)**:
-把渲染结果交给某个聊天平台的组件。
+把渲染结果交给目标平台的组件。
 _Avoid_: 通道, adapter, 发送插件
 
 **调度中心 (Dispatcher)**:

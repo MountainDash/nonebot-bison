@@ -12,7 +12,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from ...store import StoreError
 from ._transaction import ensure_transaction_started, require_sqlite
 
-__all__ = ["SCHEMA_VERSION", "install_schema", "read_schema_version"]
+__all__ = ["SCHEMA_VERSION", "check_schema_version", "install_schema", "metadata", "read_schema_version"]
 
 SCHEMA_VERSION: Final = 1
 
@@ -102,13 +102,22 @@ async def read_schema_version(connection: AsyncConnection) -> int | None:
     return recorded
 
 
+def _compatible(version: int | None) -> int:
+    if version != SCHEMA_VERSION:
+        raise StoreError(f"courier schema version {version} is not the supported version {SCHEMA_VERSION}")
+    return version
+
+
+async def check_schema_version(connection: AsyncConnection) -> int:
+    """Check a host-migrated database without creating tables or filling in a missing version."""
+    return _compatible(await read_schema_version(connection))
+
+
 async def install_schema(connection: AsyncConnection) -> int:
     """Install the tables in the host transaction, or confirm the recorded version."""
     installed = await read_schema_version(connection)
     if installed is not None:
-        if installed != SCHEMA_VERSION:
-            raise StoreError(f"courier schema version {installed} is not the supported version {SCHEMA_VERSION}")
-        return installed
+        return _compatible(installed)
     await ensure_transaction_started(connection)
     async with connection.begin_nested():
         # A name collision during first install must roll back, even for an identically shaped table.

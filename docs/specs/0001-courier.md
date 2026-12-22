@@ -309,7 +309,7 @@ bison 根据死亡阶段、必要快照和当前有效计划选择 `restart_at =
 
 `courier.store` 定义可以在后端之间复用的存储数据：`StoredParcel` 是包裹与其冻结的资源键、信道键，`Lane` 是信道的调度视图，`DeadLetter` 是终止投递代的审计记录。`waiting_heads()` 返回 `WaitingHead(lane, resource, parcel_id, due_at)`：每项都是真实存在的等待包裹，`due_at=None` 表示现在可执行，未来的期限供计算下一次唤醒。worker 只向 `begin_attempt(parcel_id, *, now)` 传要执行的包裹；Store 从原行读取信道与资源并检查最新资源期限，原子重核、标记 `executing` 并返回快照。陈旧、已暂停或未到期的选择返回 `None`，不得改取下一件。启动时 `recover_interrupted(side_effecting_by_route)` 一次性还原中断的执行，返回本次成功恢复的包裹 ID 以便提交后记录。映射键是 `station.Route(address, kind)`，`False` 表示明确无外部副作用；缺项不是 `False`。这三种操作由 Store 自行完成，不能交给尚未提交的宿主外部事务。共享数据类型不等于共享访问方式：`MemoryStore.read()`、`lane()`、`dead_letter()` 和 `set_held()` 是该实现的入口，不要求其他后端照搬。只有调用方确实需要所有后端承诺相同行为时，才把方法加入 `Store` 协议。
 
-courier 拥有自己的表与迁移，bison 拥有自己的表与迁移；双方共用 engine，**绝不跨 schema join**。但 bison 可以开启一个 SQLAlchemy 事务，把 connection 显式传给 Store，使以下业务写入与运输写入共享提交点：
+courier 与 bison 各自拥有表定义，宿主可统一执行迁移；双方共用 engine，**绝不跨 schema join**。但 bison 可以开启一个 SQLAlchemy 事务，把 connection 显式传给 Store，使以下业务写入与运输写入共享提交点：
 
 - 推后 `next_poll_at` + 入队抓取包裹；
 - 内容去重/游标推进 + 内容子包裹入队 + 父结算；
@@ -324,7 +324,7 @@ connection 只作为方法参数存在，绝不进入 Parcel。事务由 bison �
 
 无数据库的 `MemoryStore` 只保存进程内状态，不能参与宿主数据库事务；传入 `connection` 时必须拒绝操作，不能在外部事务回滚后留下已入队的包裹。
 
-SQLite 的 `install_schema(connection)` 在宿主事务内按当前声明创建初始版本 1 的表结构并写入版本记录。重复调用时确认已有版本一致，不修改已有数据。资源冷却直接保存在 `courier_resources`，信道只保存当前 head 的包裹期限。
+独立使用 SQLite 时，`install_schema(connection)` 在宿主事务内按当前声明创建初始版本 1 的表结构并写入版本记录。重复调用时确认已有版本一致，不修改已有数据。由宿主管理迁移时，可从 `courier.presets.sqlite_store.schema.metadata` 复制表定义，宿主迁移同时维护运输版本记录，启动时只校验兼容性。资源冷却直接保存在 `courier_resources`，信道只保存当前 head 的包裹期限。
 
 入队配置是 `Mapping[station.Route, station.AdmissionSelector]`。可以为一个路由提供单一 `ResourceSelector`，或者 `station.Selectors(resource=..., order_by=...)`。`station.Route.from_waybill(waybill)` 只取面单上的地址与种类，与调度时的资源、包裹 ID 无关。入队先按 id 与业务摘要判重；仅首次写入才按这对键**精确匹配**，用选中的回调计算信道与资源，与快照一并保存。没有按地址或 kind 的单项回退。未知组合是路由错误；已匹配的回调内部抛出 `KeyError` 不表示组合缺失，属于意外故障，不得捕获后转成路由死信。重放和冲突都不重新选键。选择器只返回不透明标识，不返回凭证原文；两个键都是存储行的字段，不改变包裹的 JSON 或业务摘要。
 

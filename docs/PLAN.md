@@ -11,7 +11,7 @@
 1. **每个里程碑结束时系统必须是能跑的。** 没有「中间态不可运行」的里程碑。
 2. **每个里程碑结束时必须 commit + tag + 可运行 + 测试通过。** 里程碑之间的工作区不留给下一个人。
 3. **任一里程碑不超过 1.5 周。** 超过就说明它该拆，不是说明它难。
-4. **不引入未被规格要求的依赖。** 规格允许 `anyio`、`sqlalchemy`（声明表和 Core 读写）、`pydantic` 和 `loguru`，其它依赖仍须先改规格与 ADR。
+4. **不引入未被规格要求的依赖。** `courier` 内核依赖白名单为 `anyio`、`sqlalchemy`（声明表和 Core 读写）、`pydantic` 和 `loguru`；`bison` 可按规格选用 NoneBot 及其生态基建插件（如 `nonebot-plugin-orm[sqlite]` 和 Alembic）。新增运行时依赖须先更新规格与 ADR。
 5. **里程碑顺序是依赖顺序，不是优先级。** 后续网页与迁移不能反过来迫使内核补语义。
 6. **每个里程碑拆成一个链式 PR 栈**。栈内一个 PR 只做一件事，默认约 400 行实质变更（不含测试、fixture、生成物/锁文件、纯 import/export 与纯格式调整），合并后主干测试全绿。
 7. **测试与实现在同一个 PR 里。** 不允许「先实现、后补测」，也不允许「最后来一个测试 PR 收口」；唯一的测试集中补充点是里程碑验收 PR，它不得夹带实现。
@@ -85,7 +85,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 16b | 为避免无关来源互相阻塞，分离信道保序与资源节流，验证两后端和恢复 | 16a |
 | **M3 — 可恢复的 RSS 垂直切片** | | |
 | 17 | 为隔离组件契约建立 `Component`、通用适配器、注册中心与组件资源所有权 | 16b |
-| 18 | 为冻结自然身份建立 Source / Destination / Subscription / Credential 模型、游标字段、初始 `effective_revision` 快照与唯一约束 | 17 |
+| 18 | 为冻结自然身份建立 Source / Destination / Subscription / Credential 模型、游标字段、初始 `effective_revision` 快照与唯一约束，由 `nb orm` 统一迁移业务表和运输表 | 17 |
 | 19 | 为统一生产与消费建立单组合调度器、跨 schema 同事务入队、提交后唤醒、Source 暂停恢复，以及 `merge_pending + next_poll_at` 事务与成功/DEAD/CANCELLED/暂停消费规则 | 18 |
 | 20 | 为阻止跨轮询重复实现稳定内容身份、每 Report 新预算根、独立游标、排除执行字段的业务 `content_hash`、首次 parent 保留及游标同事务 settle | 19 |
 | 21 | 为接入真实来源实现 RSS Fetcher、最新快照补抓能力与可审计补抓缺口 | 20 |
@@ -98,7 +98,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 | 28 | 为验证最小可用形态执行 M3 端到端与恢复验收（只补验收，不夹带实现） | 27 |
 | **M4 — 配置、组件生态与降级** | | |
 | 29 | 为消除配置作用域冲突实现组件 schema 与 Fetch/Parser/Enricher/Renderer 的覆盖矩阵 | 28 |
-| 30 | 为启动期暴露装配错误实现配置定位、未知组件报错、Sender/Adapter 兼容校验与 schema 注册 | 29 |
+| 30 | 为启动期暴露装配错误实现配置定位、未知组件报错、Sender/Platform 兼容校验与 schema 注册 | 29 |
 | 31 | 为控制在途变更实现由 Source/Subscription/Destination/组件默认与能力版本合成的 `effective_revision`、自然身份不可变、成员级暂停删除及 in-flight/outcome_unknown 取消保护 | 30 |
 | 32 | 为接续 external 组件实现每源有序执行计划、`plan_id / step / source_revision`、下游 `effective_revision` 与 RawPost/Report JSON 路由 | 31 |
 | 33 | 为隔离富化失败实现 Enricher 顺序、`adds / required`、独立系统错误事件及失败后下一跳 | 32 |
@@ -257,7 +257,7 @@ M3 之前「可运行」只要求 workspace 测试全绿；M3 之后要求 bot �
 **验收**
 
 1. 两个 Subscription 不能声明冲突的 Fetch/Parser/Enricher 覆盖；分别修改 Source 计划、Subscription、Destination sender/能力、组件默认与组件实现/能力版本，均产生新的 `effective_revision`；Renderer 的合法 Subscription 覆盖进入不同 render plan。
-2. 同 ID 不同渲染配置不复用旧 artifact；Sender/Adapter 不兼容在启动期报错；重投比较使用同一份 `effective_revision` 与计划快照。
+2. 同 ID 不同渲染配置不复用旧 artifact；Sender/Platform 不兼容在启动期报错；重投比较使用同一份 `effective_revision` 与计划快照。
 3. 修改配置不 retroactively 改写旧包裹；删除 Source/Subscription/Destination 只取消未产生外部副作用且未开始发送的后代，send in-flight/outcome_unknown 等待明确结果，不直接 CANCELLED；恢复暂停能唤醒。
 4. external Parser 第 N 帖失败只影响该帖；optional external Enricher 耗尽后继续下一跳，required 失败后死信；所有场景均不重新 Fetch。
 5. 同一 render plan 只渲染一次；不同 Sender 能力使用不同变体，不静默丢内容块。共享成员之一暂停时仅该成员 held，其他成员继续；成员删除不取消其他成员，held 不堵 Destination 的其他 Subscription。

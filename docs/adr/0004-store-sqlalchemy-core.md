@@ -1,8 +1,12 @@
 # SQLAlchemy Core、共享事务与后端耐久契约
 
-courier 定义 `Store` Protocol。持久化实现接收宿主注入的 `AsyncEngine`，通过 SQLAlchemy 2.0 async **Core** 读写数据库。courier 与 bison 各自拥有自己的表和迁移，不跨 schema join。两者可以在同一个 SQLAlchemy connection/transaction 中完成一次业务原子写入。
+courier 定义 `Store` Protocol。持久化实现接收宿主注入的 `AsyncEngine`，通过 SQLAlchemy 2.0 async **Core** 读写数据库。courier 与 bison 各自定义自己的表和结构变更，不跨 schema join。两者可以在同一个 SQLAlchemy connection/transaction 中完成一次业务原子写入。
 
-**用声明类定义表，用 Core 执行读写。** 每张表的列、约束和索引只在 `DeclarativeBase` 的子类中声明一次。首次安装时，同一份 `MetaData` 生成 DDL，Store 查询使用其中的 `Table` 对象。声明类只描述库表，包裹和凭据继续使用领域模型。当前实现首次安装和版本一致性检查。已有数据库按记录的版本打开，表结构变更须显式迁移。
+**用声明类定义表，用 Core 执行读写。** 每张表的当前结构只声明一次。运输表由 courier 声明并公开 `MetaData`，业务表继承 `nonebot_plugin_orm.Model`。bison 用 `Table.to_metadata()` 将运输表副本映射到同一插件的 `Model`，不修改原表的绑定信息。声明类只描述库表，业务模型、包裹和凭据保持独立。
+
+**结构归各包，迁移执行权归宿主。** 独立使用 courier 时保留 `install_schema`。在 NoneBot 中，bison 依赖 `nonebot-plugin-orm[sqlite]` 和 Alembic，统一通过 `nb orm upgrade` 安装和升级两组表，不再运行另一套建表逻辑。迁移脚本固定历史结构，不引用会演进的当前模型。已有的其他表和历史数据不删除、不自动认领。
+
+Alembic revision 记录宿主迁移历史，不另建 bison 版本表。`courier_schema_version` 独立标识运输格式：由宿主迁移显式写入，启动时只读校验，缺失或不兼容则拒绝运行，不自动填补。独立建库和宿主管理是两种部署方式，不对同一组表交替执行。
 
 **首版持久化只支持 SQLite。** `Store` 协议保持方言无关。内建的 `SQLiteStore` 可以使用 SQLite 的事务、锁和快照机制，按 SQLite 部署档案验收。进程内的 `MemoryStore` 继续用于无需持久化的场景。只有出现具体需求时才增加其他数据库后端，各后端须通过同一套运输语义测试和各自的恢复矩阵。
 
@@ -21,6 +25,7 @@ bison 的源调度、内容去重、游标推进与 courier 入队需要原子�
 - **用 ORM Session 持久化对象**：队列操作是少量显式 SQL，Session 会引入额外的生命周期、身份映射与懒加载。
 - **只做内存实现**：直接丢失重启恢复能力。
 - **各包独立提交**：会在父结算与子入队、游标推进与内容入队之间留下崩溃分叉。
+- **运输表直接继承插件模型**：使 courier 的独立安装也依赖 NoneBot；由 bison 映射运输表即可让同一套迁移工具发现它们。
 - **把跨 schema join 当作组合方式**：破坏包边界；这里需要的是共同提交，不是关系查询。
 
 ## Consequences

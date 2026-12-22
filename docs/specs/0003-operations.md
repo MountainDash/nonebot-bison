@@ -6,6 +6,7 @@
 
 ```text
 加载全部插件与专线
+→ 检查 Alembic 迁移与模型是否一致，校验 courier 运输格式版本
 → 收集注册、解析配置、校验自然身份与组件装配
 → 为每个 Source 编译执行计划
 → 一次性列出全部缺失项，失败则拒绝启动
@@ -65,6 +66,10 @@ courier 的跨后端契约是：结算原子、已提交状态在存储承诺的
 - 不在事务内执行网络、渲染或文件等待的短事务。
 
 宿主在创建文件数据库 engine 后、借出第一条连接前调用 `courier.presets.sqlite_store.profile.apply_profile(engine)`。档案要求可提交、可回滚的事务；内存库无法启用 WAL，自动提交模式也不能保证父子一起写入。配置不满足时应拒绝启动，而不是在较弱的档案下继续运输。
+
+NoneBot 部署时通过插件列表加载 `bison`，连接串继续由 `nonebot-plugin-orm` 配置（单个默认库，例如 `SQLALCHEMY_DATABASE_URL=sqlite+aiosqlite:///bison.db` 或 `SQLALCHEMY_BINDS` 的空键，二选一；保留 `ALEMBIC_STARTUP_CHECK=true`）。后端实现与方言专属参数通过带判别标签 `impl` 的 `BISON_STORAGE` 配置声明（默认为 `{"impl": "sqlite", "busy_timeout_ms": 5000}`），启动时按 `impl` 校验 URL 方言、应用部署档案并分派后端策略。`nonebot-plugin-orm` 0.8.4 的迁移检查不能处理多库的多个变更集，因此当前拒绝命名绑定。接入时将配置解析为带部署档案的同一个 `AsyncEngine` 供 ORM、业务和运输共用，不另开连接池。直接提供引擎时必须尚未使用。
+
+首次安装或升级时，备份数据库并执行 `nb orm upgrade`，随后执行 `nb orm check`。业务表和运输表由同一套 Alembic revision 管理，启动时另校验 `courier_schema_version` 的版本行。不要用 `sync` 或 `stamp` 代替迁移，也不在服务中调用 `install_schema`。已有同名表但没有对应迁移历史时拒绝覆盖，不支持用降级删除历史数据。旧部署的业务数据接管是独立步骤，见 §8。
 
 这些是 SQLite 配置，不是 `Store` Protocol 的永久要求。更换 Store 时必须提供等价或明确不同的耐久档案，并重新执行崩溃矩阵。
 

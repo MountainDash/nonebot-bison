@@ -4,6 +4,8 @@
 
 首版 bison 只支持 SQLite 文件库。业务表与 courier 的运输表使用宿主提供的同一 SQLite `AsyncEngine`。需要原子写入时共用同一个 `AsyncConnection`，由宿主提交或回滚。宿主仅配置了其他数据库时，装配须明确报错，不自动另建 SQLite 文件。
 
+数据库宿主使用 `nonebot-plugin-orm[sqlite]`。业务表继承插件的 `Model`，运输表从 courier 公开的 `metadata` 映射到同一绑定。两组表由 bison 随包提供的 Alembic 迁移统一安装和升级；应用层不自行建表，不维护第二份业务 schema 版本。详见 [ADR 0004](../adr/0004-store-sqlalchemy-core.md)。
+
 ## 1. 组件模型
 
 **五类组件，按能力协议设站，一个通用站点接驳口（`Dock`）。** 组件作者不写 courier 的面单、地址、资源键、血缘或 `next_attempt_at`。
@@ -148,7 +150,7 @@ Source 到期
 | 表 | 关键字段与不变量 |
 |---|---|
 | **source** | `id`、`line`、`fetcher_id`、`platform_key`、`display_name*`、`interval`、`next_poll_at`、`merge_pending`、`latest_merged_slot`、`cursor`、`revision`、`enabled` |
-| **destination** | `id`、`adapter`、`native_id`、`sender`、`revision`、`paused` |
+| **destination** | `id`、`platform`、`native_id`、`sender`、`display_name*`、`revision`、`paused` |
 | **subscription** | `id`、`source_id`、`destination_id`、`renderer_id`、`filters`、`config`、`revision`、`paused`、`created_at` |
 | **source_post** | `source_id`、`post_id`、`content_revision`、内容摘要、观察状态、首次见到时间、首次订阅快照引用 |
 | **execution_plan** | `plan_id`、源、`source_revision`、有序步骤与配置快照 |
@@ -159,7 +161,7 @@ Source 到期
 自然身份规则：
 
 - Source 的 `(line, fetcher_id, platform_key)` 唯一且创建后不可变；换账号必须新建 Source。
-- Destination 的 `(adapter, native_id)` 唯一且创建后不可变；换真实聊天位置必须新建 Destination。
+- Destination 的 `(platform, native_id)` 唯一且创建后不可变；换真实接收位置必须新建 Destination。
 - 名字是展示缓存：TTL 7 天、可手动刷新；取不到名字不得阻断订阅。
 - 删除后重建使用新对象 id，不继承旧对象的身份、游标或订阅关系。
 
@@ -255,7 +257,7 @@ artifact 兼容性比较实际影响产物的 Renderer 配置、实现版本、�
 4. 原生媒体不可用或 Sender 不支持媒体时，退到内建最终纯文本。
 5. 所有可用变体都失败才进死信。
 
-组件必须响应取消并清理自己的资源。关闭导致的取消不降级，包裹等待重启。Sender 瞬态失败只重试发送，不改变内容；Sender 与 `destination.adapter` 不兼容属于启动期装配错误，不属于内容降级。
+组件必须响应取消并清理自己的资源。关闭导致的取消不降级，包裹等待重启。Sender 瞬态失败只重试发送，不改变内容；Sender 与 `destination.platform` 不兼容属于启动期装配错误，不属于内容降级。
 
 每次降级产生结构化事件，携带 `subscription / destination / renderer / sender / from / to / reason`，同时按订阅与目的地投影 24h 统计。静默丢弃内容块禁止。
 

@@ -59,10 +59,14 @@ async def test_admission_order_is_unique_even_for_parcels_on_different_resources
 async def test_a_fresh_database_has_no_version_until_it_is_installed(sql_engine: AsyncEngine) -> None:
     async with sql_engine.connect() as connection:
         assert await schema.read_schema_version(connection) is None
+        with pytest.raises(StoreError, match="version"):
+            _ = await schema.check_schema_version(connection)
+        assert await connection.run_sync(_table_names) == []
     async with sql_engine.begin() as connection:
         assert await schema.install_schema(connection) == schema.SCHEMA_VERSION
     async with sql_engine.connect() as connection:
         assert await schema.read_schema_version(connection) == schema.SCHEMA_VERSION
+        assert await schema.check_schema_version(connection) == schema.SCHEMA_VERSION
 
 
 async def test_rolling_back_a_first_install_leaves_no_tables_and_allows_retry(sql_engine: AsyncEngine) -> None:
@@ -107,6 +111,8 @@ async def test_a_database_written_by_another_version_is_refused_and_left_alone(s
         definitions = (await connection.exec_driver_sql("SELECT name, sql FROM sqlite_master ORDER BY name")).all()
 
     async with sql_engine.begin() as connection:
+        with pytest.raises(StoreError, match="version"):
+            _ = await schema.check_schema_version(connection)
         with pytest.raises(StoreError, match="version"):
             _ = await schema.install_schema(connection)
     async with sql_engine.connect() as connection:

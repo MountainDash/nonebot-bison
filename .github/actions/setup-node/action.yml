@@ -11,7 +11,7 @@ runs:
     - name: Set Up Pnpm
       uses: pnpm/action-setup@v4
       with:
-        version: 9
+        version: 12.31.0
 
     - id: pnpm-cache-dir-path
       run: echo "::set-output name=dir::$(pnpm store path)"
